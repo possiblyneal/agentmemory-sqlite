@@ -1,6 +1,8 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   armOrder,
@@ -398,6 +400,28 @@ describe("runCli", () => {
       }, { timeout: 3_000 })
       .toBe(false);
   });
+
+  it("kills a call in flight when the runner is stopped with a signal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "resume-probe-cli-"));
+    const pidFile = join(dir, "pid");
+    const module = pathToFileURL(join(process.cwd(), "eval/runner/resume-probe.ts")).href;
+    const script = `const { runCli } = await import(${JSON.stringify(module)}); await runCli("sh", ["-c", "echo $$ > ${pidFile}; sleep 30"], "", 60_000);`;
+    const runner = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { stdio: "ignore" });
+    const exited = new Promise<number | null>((settle) => runner.on("exit", (code) => settle(code)));
+    await expect.poll(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", { timeout: 20_000 }).toBe(true);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    runner.kill("SIGINT");
+    expect(await exited).toBe(130);
+    await expect
+      .poll(() => {
+        try {
+          return process.kill(pid, 0);
+        } catch {
+          return false;
+        }
+      }, { timeout: 3_000 })
+      .toBe(false);
+  }, 30_000);
 
   it("drains stderr so a command that writes much of it still finishes", async () => {
     const script = `process.stderr.write("e".repeat(1_000_000), () => process.stdout.write("ok"))`;

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { constants, homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -400,23 +400,48 @@ export function parseCliResult(stdout: string): ReaderReply {
 
 const CLI_DEADLINE_MS = 600_000;
 
+const liveGroups = new Set<number>();
+
+function killGroup(pid: number): void {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // the group is already gone
+  }
+}
+
+let stopsKillCalls = false;
+
+// The calls run in their own process groups, which a Ctrl-C to the runner
+// does not reach, so stopping the runner kills them before it exits.
+function killCallsOnStop(): void {
+  if (stopsKillCalls) return;
+  stopsKillCalls = true;
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.once(signal, () => {
+      for (const pid of liveGroups) killGroup(pid);
+      process.exit(128 + constants.signals[signal]);
+    });
+  }
+}
+
 // A child that writes much to stderr would block on a full pipe, so stderr is
 // drained and its tail reported. The command runs as its own process group:
 // the deadline, which runs until the pipes close, kills the whole group, so no
 // descendant keeps running or holds the pipes open, and rejects once the
-// command has exited, so a retry never runs beside it.
+// command has exited, so a retry never runs beside it. Stopping the runner
+// with a signal kills the group too; a SIGKILL or power cut to the runner can
+// still leave a call running to its own end.
 export function runCli(command: string, args: string[], input: string, deadlineMs: number): Promise<string> {
+  killCallsOnStop();
   return new Promise<string>((done, fail) => {
     const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], detached: true });
+    if (child.pid !== undefined) liveGroups.add(child.pid);
     let timedOut = false;
     let exited = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        process.kill(-child.pid!, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
+      if (child.pid !== undefined) killGroup(child.pid);
       if (exited) fail(new Error(`${command} passed its ${deadlineMs} ms deadline; ${detail()}`));
     }, deadlineMs);
     let out = "";
@@ -432,6 +457,7 @@ export function runCli(command: string, args: string[], input: string, deadlineM
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      if (child.pid !== undefined) liveGroups.delete(child.pid);
       if (timedOut) return;
       if (code === 0) done(out);
       else fail(new Error(`${command} exited ${code}; ${detail()}`));
