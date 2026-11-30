@@ -1,6 +1,6 @@
 # 2026-11-30 — Skip restated lines in the resume Injection (#610, H11)
 
-**Commit:** baseline `677679ed`; treatment arm = the commit carrying this file (eval-side only, no production change)
+**Commit:** baseline `677679ed`; treatment arm `c85a2be3` (eval-side only, no production change)
 **Bench:** `eval:resume-restated` (char side) and `eval:resume-probe` (paired probe), dev split
 **Hardware:** local, Node v22
 **Embeddings:** none
@@ -45,6 +45,17 @@ Net loss 2, invented-progress rise 1, verdict reject. Candidates: 813 found, 521
 | Treatment compute per resume, cohort | median 0.045 ms, p95 0.093 ms, max 0.104 ms |
 | Treatment compute, all 813 found, max | 0.750 ms |
 | Hook budget (`INJECT_TIMEOUT_MS`) | 2,500 ms |
+
+### Reader pilot
+
+The reader was chosen from a `--pilot` run: 5 dev-split resumes, control arm only, the same 5 for each reader, judge `claude-sonnet-5-5`. That run predates the streaming scan, so it drew from a smaller pool of 7 usable resumes. The Operator chose Opus.
+
+| Reader | Reader input / output tokens | Reader cost | Judge cost | Wall time |
+|---|---|---|---|---|
+| `claude-sonnet-5-5` | 137,817 / 4,874 | $0.8766 | $0.0921 | 76.0 s |
+| `claude-opus-5-5` | 137,804 / 7,442 | $1.8045 | $0.1012 | 97.8 s |
+
+Input tokens count fresh, cache-written and cache-read input. Five resumes is a smoke check, not a quality comparison.
 
 ## Decision rule
 

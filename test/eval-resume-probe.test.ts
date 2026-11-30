@@ -8,15 +8,18 @@ import {
   conversationSince,
   decideTreatment,
   findResumes,
+  freezeCohort,
   parseCliResult,
   parseEntries,
   postResumeKey,
   priorInjections,
   readEntries,
   resumeCandidates,
+  runCli,
   runResume,
   tailCap,
   type Arm,
+  type Candidate,
   type Entry,
 } from "../eval/runner/resume-probe.js";
 
@@ -294,5 +297,39 @@ describe("runResume", () => {
     await expect(
       runResume({ resume, entries, arms: [], reader: async () => ({ text: "x", inputTokens: 1, outputTokens: 1, costUsd: 0 }), judge: async () => ({ text: "not json", inputTokens: 1, outputTokens: 1, costUsd: 0 }), tailTokens: 100 }),
     ).rejects.toThrow(/judge/);
+  });
+});
+
+describe("freezeCohort", () => {
+  const cand = (id: string): Candidate => ({ resume: { id } as Candidate["resume"], usable: true, file: `${id}.jsonl`, project: "p" });
+  const dir = () => mkdtempSync(join(tmpdir(), "resume-probe-cohort-"));
+
+  it("keeps the first run's cohort when a restart would select another", () => {
+    const path = join(dir(), "cohort.json");
+    const all = [cand("a"), cand("b"), cand("c")];
+    expect(freezeCohort(path, [all[0]], all).map((c) => c.resume.id)).toEqual(["a"]);
+    expect(freezeCohort(path, [all[1]], all).map((c) => c.resume.id)).toEqual(["a"]);
+  });
+
+  it("refuses a restart that can no longer find a frozen resume", () => {
+    const path = join(dir(), "cohort.json");
+    freezeCohort(path, [cand("a")], [cand("a")]);
+    expect(() => freezeCohort(path, [cand("b")], [cand("b")])).toThrow(/a/);
+  });
+});
+
+describe("runCli", () => {
+  const node = process.execPath;
+
+  it("returns stdout of a command that exits 0", async () => {
+    await expect(runCli(node, ["-e", "process.stdin.pipe(process.stdout)"], "hi", 10_000)).resolves.toBe("hi");
+  });
+
+  it("rejects, rather than hanging, when the command passes its deadline", async () => {
+    await expect(runCli(node, ["-e", "setTimeout(() => {}, 60_000)"], "", 200)).rejects.toThrow(/200 ms/);
+  });
+
+  it("rejects, rather than crashing, when the command exits before reading a large prompt", async () => {
+    await expect(runCli(node, ["-e", "process.exit(1)"], "x".repeat(4_000_000), 10_000)).rejects.toThrow();
   });
 });

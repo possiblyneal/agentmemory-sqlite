@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -398,6 +398,28 @@ export function parseCliResult(stdout: string): ReaderReply {
   };
 }
 
+const CLI_DEADLINE_MS = 600_000;
+
+export function runCli(command: string, args: string[], input: string, deadlineMs: number): Promise<string> {
+  return new Promise<string>((done, fail) => {
+    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      fail(new Error(`${command} passed its ${deadlineMs} ms deadline`));
+    }, deadlineMs);
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stdin.on("error", fail);
+    child.on("error", fail);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) done(out);
+      else fail(new Error(`${command} exited ${code}: ${out.slice(0, 200)}`));
+    });
+    child.stdin.end(input);
+  });
+}
+
 // The authenticated Claude Code CLI with no tools, settings, plugins, MCP
 // servers or skills, so no hook fires: nothing is injected into the reader and
 // nothing reaches the live store.
@@ -408,14 +430,7 @@ function cliReader(model: string, dir: string): Reader {
     const args = ["-p", "--model", model, "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", "", "--disable-slash-commands", "--system-prompt-file", systemFile];
     for (let attempt = 1; ; attempt++) {
       try {
-        return parseCliResult(await new Promise<string>((done, fail) => {
-          const child = spawn("claude", args, { stdio: ["pipe", "pipe", "pipe"] });
-          let out = "";
-          child.stdout.on("data", (d) => (out += d));
-          child.on("error", fail);
-          child.on("close", (code) => (code === 0 ? done(out) : fail(new Error(`claude -p exited ${code}: ${out.slice(0, 200)}`))));
-          child.stdin.end(user);
-        }));
+        return parseCliResult(await runCli("claude", args, user, CLI_DEADLINE_MS));
       } catch (err) {
         if (attempt >= 3) throw err;
         await new Promise((r) => setTimeout(r, 30_000 * attempt));
@@ -461,6 +476,21 @@ export async function scanCandidates(root: string, projects: string[], mention: 
   return { candidates, scanned };
 }
 
+// The first run's cohort is the run's cohort: a restart whose scan or split
+// selects differently still scores, tallies and decides the same resumes.
+export function freezeCohort(path: string, cohort: Candidate[], all: Candidate[]): Candidate[] {
+  if (!existsSync(path)) {
+    writeJsonAtomic(path, cohort.map((c) => c.resume.id));
+    return cohort;
+  }
+  const byId = new Map(all.map((c) => [c.resume.id, c]));
+  return (JSON.parse(readFileSync(path, "utf8")) as string[]).map((id) => {
+    const c = byId.get(id);
+    if (!c) throw new Error(`${path} names resume ${id}, which this scan no longer finds; use another --label`);
+    return c;
+  });
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
@@ -500,14 +530,20 @@ async function main(): Promise<void> {
   const inSplit = selectSplit("resume-probe", candidates, split, (c) => c.resume.id, (c) => c.project);
   const keyed = inSplit.filter((c) => c.usable);
   const excluded = inSplit.length - keyed.length;
-  const cohort = [...keyed].sort((a, b) => sha256(a.resume.id).localeCompare(sha256(b.resume.id))).slice(0, limit);
+  const cohort = freezeCohort(
+    join(outDir, "cohort.json"),
+    [...keyed].sort((a, b) => sha256(a.resume.id).localeCompare(sha256(b.resume.id))).slice(0, limit),
+    keyed,
+  );
   console.log(`${scanned} transcripts, ${candidates.length} resumes found, ${inSplit.length} in split ${split}, ${excluded} excluded with nothing after them, ${cohort.length} in cohort`);
 
   const rowsPath = join(outDir, "rows.ndjson");
-  const rows = repairNdjson<ResumeRow>(rowsPath);
+  const stored = repairNdjson<ResumeRow>(rowsPath);
   const wanted = [CONTROL, ...arms.map((a) => a.name)];
+  if (stored.some((r) => r.arms.map((a) => a.arm).join() !== wanted.join())) throw new Error(`${rowsPath} holds rows for other arms; use another --label`);
+  const cohortIds = new Set(cohort.map((c) => c.resume.id));
+  const rows = stored.filter((r) => cohortIds.has(r.id));
   const done = new Set(rows.map((r) => r.id));
-  if (rows.some((r) => r.arms.map((a) => a.arm).join() !== wanted.join())) throw new Error(`${rowsPath} holds rows for other arms; use another --label`);
   const started = Date.now();
   let loaded: { file: string; entries: Entry[] } | undefined;
   for (const c of cohort) {

@@ -1,6 +1,6 @@
 # 2026-11-30 — Escape only `&`, `<`, `>` in prompt-submit element text (#611, H12)
 
-**Commit:** treatment = the commit carrying this file; control = `2c839c34`
+**Commit:** treatment `47a5914d`; control `2c839c34`
 **Bench:** `eval:gate` and `eval:coding-life` (coding-agent-life-v2, BM25 adapters), plus a re-render of the Operator's transcripts
 **Hardware:** local, Node v22
 **Embeddings:** none for the gate; as `eval:coding-life` default
@@ -8,7 +8,7 @@
 
 ## Headline
 
-`escapeXml` (`src/utils/xml.ts`) no longer escapes `"` and `'`. Re-rendering the prompt-submit Injections in the 2,500 most recently modified main-Session transcripts containing `agentmemory-` (3,555 Injections, 4,929,133 chars) removes 175,805 chars, 3.57%. 2,788 of the 3,555 (78.4%) carried quote entities. No gated metric moved: all 9 recall, precision and no-answer rows equal the baseline on both arms (+0.000), and p95 stays under the 500 ms ceiling. Prompt-submit mean chars fell 160 → 149 on the gate bench (6.9%) and 143 → 136 on `eval:coding-life` (4.9%).
+`escapeXml` (`src/utils/xml.ts`) no longer escapes `"` and `'`. Re-rendering the prompt-submit Injections in the 2,500 most recently modified main-Session transcripts containing `agentmemory-` (3,555 Injections, 4,929,133 chars) removes 175,805 chars, 3.57%. 2,788 of the 3,555 (78.4%) carried quote entities. No gated metric moved: all 9 recall, precision and no-answer rows equal the baseline on both arms (+0.000). Treatment p95 is 15 ms for prompt-submit and 5 ms for session-start against the 500 ms ceiling (`eval:gate` rerun on `fb302905`, which carries the same `escapeXml`; control p95 was not recorded). Prompt-submit mean chars fell 160 → 149 on the gate bench (6.9%) and 143 → 136 on `eval:coding-life` (4.9%).
 
 ## Per path
 
@@ -31,7 +31,7 @@ The 3.57% is below the ticket's "about 4.5%" (156,400 chars over 2,449 Injection
 
 ```sh
 git checkout 2c839c34 && npm ci && npm run build && npm run eval:gate && npm run eval:coding-life   # control
-git checkout <treatment> && npm run build && npm run eval:gate && npm run eval:coding-life
+git checkout 47a5914d && npm run build && npm run eval:gate && npm run eval:coding-life
 ```
 
 ## Notes
