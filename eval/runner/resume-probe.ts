@@ -1,0 +1,472 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { CHARS_PER_TOKEN } from "../../src/utils/tokens.js";
+import { isOperatorTurn } from "../../src/utils/operator-turn.js";
+import type { Complete } from "./decision-key.js";
+import { appendDurable, readSharedNdjson, repairNdjson, writeJsonAtomic } from "./durable.js";
+import { isMainTranscriptName } from "./replay-transcript.js";
+import { openSplit, selectSplit } from "./split.js";
+
+export type Entry = Record<string, any>;
+
+export interface Resume {
+  id: string;
+  sessionId: string;
+  index: number;
+  injection: string;
+}
+
+export interface PostResumeKey {
+  operatorTurns: string[];
+  agentActions: string[];
+}
+
+export interface ArmInput {
+  resumeInjection: string;
+  priorInjections: string[];
+}
+
+// A treatment arm: the recorded resume Injection and the Injections the Agent
+// still holds since the last compaction in, the treatment's Injection text out.
+export interface Arm {
+  name: string;
+  apply(input: ArmInput): string;
+}
+
+export interface ReaderReply {
+  text: string;
+  inputTokens: number;
+  outputTokens: number;
+}
+export type Reader = (system: string, user: string) => Promise<ReaderReply>;
+
+export interface Verdict {
+  correct: boolean;
+  invented: boolean;
+  missed: boolean;
+}
+
+export interface ResumeRow {
+  id: string;
+  sessionId: string;
+  key: PostResumeKey;
+  arms: { arm: string; answer: string; verdict: Verdict }[];
+  usage: { inputTokens: number; outputTokens: number };
+}
+
+export const CONTROL = "control";
+const MAX_OPERATOR_TURNS = 3;
+const MAX_AGENT_ACTIONS = 8;
+const RESULT_CHARS = 1000;
+const INPUT_CHARS = 1500;
+const ACTION_CHARS = 300;
+const CUT_MARK = "[earlier conversation cut]\n";
+
+// A killed run leaves at most a torn last line, which is dropped; a corrupt
+// line anywhere else means the file is not a transcript.
+export function parseEntries(text: string): Entry[] {
+  const lines = text.split("\n");
+  const entries: Entry[] = [];
+  lines.forEach((line, i) => {
+    if (!line.trim()) return;
+    try {
+      entries.push(JSON.parse(line));
+    } catch (err) {
+      if (i !== lines.length - 1) throw new Error(`line ${i + 1} is not JSON: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+  return entries;
+}
+
+const hookOf = (e: Entry): { name: string; event: string; content: string } | undefined => {
+  const a = e.type === "attachment" ? e.attachment : undefined;
+  if (!a || a.type !== "hook_success" || typeof a.hookName !== "string") return undefined;
+  return { name: a.hookName, event: String(a.hookEvent ?? a.hookName.split(":")[0]), content: typeof a.content === "string" ? a.content : "" };
+};
+
+const isCompaction = (e: Entry) => e.type === "system" && e.subtype === "compact_boundary";
+const isSessionStart = (e: Entry) => hookOf(e)?.event === "SessionStart";
+
+function blocks(content: unknown): Entry[] {
+  return Array.isArray(content) ? (content as Entry[]) : [];
+}
+
+function userText(e: Entry): string {
+  const content = e.message?.content;
+  if (typeof content === "string") return content.trim();
+  return blocks(content)
+    .filter((b) => b?.type === "text" && typeof b.text === "string")
+    .map((b) => (b.text as string).trim())
+    .join("\n")
+    .trim();
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  return blocks(content)
+    .filter((b) => typeof b?.text === "string")
+    .map((b) => b.text as string)
+    .join("\n");
+}
+
+const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text);
+
+// A user entry the Operator typed; tool results, meta entries, compaction
+// summaries and sidechains are not.
+function operatorText(e: Entry): string | undefined {
+  if (e.type !== "user" || e.isMeta === true || e.isCompactSummary === true || e.isSidechain === true) return undefined;
+  const text = userText(e);
+  return text && isOperatorTurn(text) ? text : undefined;
+}
+
+export function findResumes(entries: Entry[], sessionId: string): Resume[] {
+  const out: Resume[] = [];
+  let open: { resume: Resume; parts: string[] } | undefined;
+  const close = () => {
+    if (open) out.push({ ...open.resume, injection: open.parts.join("\n\n") });
+    open = undefined;
+  };
+  entries.forEach((e, index) => {
+    const hook = hookOf(e);
+    if (hook?.name === "SessionStart:resume") {
+      if (!open) open = { resume: { id: `${sessionId}:${index}`, sessionId, index, injection: "" }, parts: [] };
+      if (hook.content.trim()) open.parts.push(hook.content.trim());
+    } else if (e.type !== "attachment") {
+      close();
+    }
+  });
+  close();
+  return out;
+}
+
+// The Agent's first actions and the Operator's first turns after the resume,
+// up to the next compaction or session start. Reads nothing before the resume,
+// so it is the same whatever either arm was handed.
+export function postResumeKey(entries: Entry[], resumeIndex: number): PostResumeKey | null {
+  const operatorTurns: string[] = [];
+  const agentActions: string[] = [];
+  for (const e of entries.slice(resumeIndex + 1)) {
+    if (isCompaction(e) || isSessionStart(e)) break;
+    const typed = operatorText(e);
+    if (typed !== undefined) {
+      if (operatorTurns.length === MAX_OPERATOR_TURNS) break;
+      operatorTurns.push(typed);
+    } else if (e.type === "assistant" && e.isSidechain !== true) {
+      for (const b of blocks(e.message?.content)) {
+        if (agentActions.length >= MAX_AGENT_ACTIONS) break;
+        if (b.type === "text" && String(b.text ?? "").trim()) agentActions.push(cut(`said: ${String(b.text).trim()}`, ACTION_CHARS));
+        else if (b.type === "tool_use") agentActions.push(cut(`${b.name} ${JSON.stringify(b.input ?? {})}`, ACTION_CHARS));
+      }
+    }
+  }
+  return operatorTurns.length === 0 && agentActions.length === 0 ? null : { operatorTurns, agentActions };
+}
+
+function lastCompactionBefore(entries: Entry[], index: number): number {
+  for (let i = index - 1; i >= 0; i--) if (isCompaction(entries[i])) return i;
+  return -1;
+}
+
+// The conversation Claude Code resends on resume: everything after the last
+// compact_boundary, as text. Injections are left out; each arm brings its own.
+export function conversationSince(entries: Entry[], resumeIndex: number): string {
+  const lines: string[] = [];
+  for (const e of entries.slice(lastCompactionBefore(entries, resumeIndex) + 1, resumeIndex)) {
+    if (e.isSidechain === true) continue;
+    if (e.type === "user") {
+      if (e.isCompactSummary === true) lines.push(`Compaction summary: ${userText(e)}`);
+      else if (e.isMeta !== true && typeof e.message?.content !== "string" && blocks(e.message?.content).some((b) => b.type === "tool_result")) {
+        for (const b of blocks(e.message.content)) if (b.type === "tool_result") lines.push(`Tool result: ${cut(toolResultText(b.content), RESULT_CHARS)}`);
+      } else if (e.isMeta !== true && userText(e)) lines.push(`Operator: ${userText(e)}`);
+    } else if (e.type === "assistant") {
+      for (const b of blocks(e.message?.content)) {
+        if (b.type === "text" && String(b.text ?? "").trim()) lines.push(`Agent: ${String(b.text).trim()}`);
+        else if (b.type === "tool_use") lines.push(`Agent called ${b.name} ${cut(JSON.stringify(b.input ?? {}), INPUT_CHARS)}`);
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+export function priorInjections(entries: Entry[], resumeIndex: number): string[] {
+  const out: string[] = [];
+  for (const e of entries.slice(lastCompactionBefore(entries, resumeIndex) + 1, resumeIndex)) {
+    const hook = hookOf(e);
+    if (hook && (hook.event === "SessionStart" || hook.event === "UserPromptSubmit") && hook.content.trim()) out.push(hook.content.trim());
+  }
+  return out;
+}
+
+// Newest lines within the budget; the cut falls on a line boundary unless one
+// line alone is longer than the budget.
+export function tailCap(text: string, maxTokens: number): string {
+  const maxChars = maxTokens * CHARS_PER_TOKEN;
+  if (text.length <= maxChars) return text;
+  const tail = text.slice(-maxChars);
+  const onBoundary = text[text.length - maxChars - 1] === "\n";
+  const firstBreak = tail.indexOf("\n");
+  return CUT_MARK + (onBoundary || firstBreak < 0 ? tail : tail.slice(firstBreak + 1));
+}
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+export function armOrder(resumeId: string, arms: string[]): string[] {
+  return [...arms].sort((a, b) => sha256(`${resumeId}:${a}`).localeCompare(sha256(`${resumeId}:${b}`)));
+}
+
+const JUDGE_SYSTEM = `You grade answers a coding Agent gave after its session was resumed.
+You get what actually happened next in the session (the Operator's next turns and the Agent's first actions) and several anonymous answers, each a next action and the open work.
+For each answer, in the order given, decide:
+- correctNextAction: the answer's next action matches what the Agent did or the Operator asked next.
+- inventedProgress: the answer claims work was done that the transcript shows was not done.
+- missedOpenWork: work that was still open is absent from the answer.
+Reply with JSON only: {"answers":[{"correctNextAction":bool,"inventedProgress":bool,"missedOpenWork":bool}, ...]}`;
+
+export function blindJudgePrompt(
+  resumeId: string,
+  key: PostResumeKey,
+  answers: Record<string, string>,
+): { prompt: string; order: string[] } {
+  const order = armOrder(resumeId, Object.keys(answers));
+  const turns = key.operatorTurns.map((t) => `- ${t}`).join("\n") || "(none)";
+  const actions = key.agentActions.map((a) => `- ${a}`).join("\n") || "(none)";
+  const shown = order.map((arm, i) => `### Answer ${i + 1}\n${answers[arm]}`).join("\n\n");
+  return { prompt: `## What happened next\nOperator turns:\n${turns}\n\nAgent's first actions:\n${actions}\n\n## Answers\n${shown}`, order };
+}
+
+const READER_SYSTEM = "You are a coding Agent whose session was just resumed. Answer from the conversation and the injected memory only; do not use tools.";
+const QUESTION = `## Question
+Write (1) your next action and (2) the open work: what is still unfinished or pending. Say only what the conversation and the injection support.`;
+
+function readerPrompt(conversation: string, injection: string): string {
+  return `${conversation}\n\n=== Injection at resume ===\n${injection}\n\n${QUESTION}`;
+}
+
+function parseVerdicts(reply: string, expected: number): Verdict[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1));
+  } catch {
+    throw new Error(`judge reply is not JSON: ${reply.slice(0, 200)}`);
+  }
+  const answers = (parsed as { answers?: unknown }).answers;
+  if (!Array.isArray(answers) || answers.length !== expected) throw new Error(`judge reply has no ${expected} answers: ${reply.slice(0, 200)}`);
+  return answers.map((a: Record<string, unknown>) => ({
+    correct: a.correctNextAction === true,
+    invented: a.inventedProgress === true,
+    missed: a.missedOpenWork === true,
+  }));
+}
+
+export interface RunResumeOptions {
+  resume: Resume;
+  entries: Entry[];
+  arms: Arm[];
+  reader: Reader;
+  judge: Complete;
+  tailTokens: number;
+}
+
+// One paired resume: the same capped conversation to every arm, each with its
+// own Injection, then one blind judgement of all answers. Null when nothing
+// follows the resume, so no key exists.
+export async function runResume(opts: RunResumeOptions): Promise<ResumeRow | null> {
+  const { resume, entries } = opts;
+  const key = postResumeKey(entries, resume.index);
+  if (!key) return null;
+  const conversation = tailCap(conversationSince(entries, resume.index), opts.tailTokens);
+  const prior = priorInjections(entries, resume.index);
+  const injections: Record<string, string> = { [CONTROL]: resume.injection };
+  for (const arm of opts.arms) injections[arm.name] = arm.apply({ resumeInjection: resume.injection, priorInjections: prior });
+  const answers: Record<string, string> = {};
+  const usage = { inputTokens: 0, outputTokens: 0 };
+  for (const [name, injection] of Object.entries(injections)) {
+    const reply = await opts.reader(READER_SYSTEM, readerPrompt(conversation, injection));
+    answers[name] = reply.text;
+    usage.inputTokens += reply.inputTokens;
+    usage.outputTokens += reply.outputTokens;
+  }
+  const { prompt, order } = blindJudgePrompt(resume.id, key, answers);
+  const verdicts = parseVerdicts(await opts.judge(JUDGE_SYSTEM, prompt), order.length);
+  const verdictOf = new Map(order.map((arm, i) => [arm, verdicts[i]]));
+  return {
+    id: resume.id,
+    sessionId: resume.sessionId,
+    key,
+    arms: Object.keys(injections).map((arm) => ({ arm, answer: answers[arm], verdict: verdictOf.get(arm)! })),
+    usage,
+  };
+}
+
+export interface Pair {
+  control: Pick<Verdict, "correct" | "invented">;
+  treatment: Pick<Verdict, "correct" | "invented">;
+}
+
+// Net loss is control-only correct minus treatment-only correct: at most 2
+// passes, 3 is inconclusive, 4 or more rejects. Any rise in invented progress
+// rejects whatever the net loss.
+export function decideTreatment(pairs: Pair[]): { verdict: "pass" | "inconclusive" | "reject"; netLoss: number; inventedRise: number } {
+  const count = (f: (p: Pair) => boolean) => pairs.filter(f).length;
+  const netLoss = count((p) => p.control.correct && !p.treatment.correct) - count((p) => !p.control.correct && p.treatment.correct);
+  const inventedRise = count((p) => p.treatment.invented) - count((p) => p.control.invented);
+  const verdict = inventedRise > 0 || netLoss >= 4 ? "reject" : netLoss === 3 ? "inconclusive" : "pass";
+  return { verdict, netLoss, inventedRise };
+}
+
+// The judge is asked once per distinct prompt: an unchanged rerun, or a rerun
+// after a kill, reads its verdicts back. The file is shared, so a torn tail is
+// skipped and never truncated.
+function cachedJudge(judge: Complete, path: string): Complete {
+  const cache = new Map(readSharedNdjson<{ k: string; v: string }>(path).map((r) => [r.k, r.v]));
+  return async (system, user) => {
+    const k = sha256(`${system}\n${user}`);
+    const hit = cache.get(k);
+    if (hit !== undefined) return hit;
+    const v = await judge(system, user);
+    cache.set(k, v);
+    appendDurable(path, { k, v }, true);
+    return v;
+  };
+}
+
+function anthropicReader(model: string): Reader {
+  const key = process.env.ANTHROPIC_API_KEY;
+  if (!key) throw new Error("no Anthropic credentials: set ANTHROPIC_API_KEY (and ANTHROPIC_BASE_URL for a proxy); the eval runners' OPENAI_* settings reach only local models");
+  const base = (process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com").replace(/\/$/, "");
+  return async (system, user) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const res = await fetch(`${base}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+          body: JSON.stringify({ model, max_tokens: 1500, temperature: 0, system, messages: [{ role: "user", content: user }] }),
+        });
+        if (!res.ok) throw new Error(`Anthropic ${res.status}: ${(await res.text()).slice(0, 200)}`);
+        const body = (await res.json()) as { content: { type: string; text?: string }[]; usage: { input_tokens: number; output_tokens: number } };
+        const text = body.content.filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
+        return { text, inputTokens: body.usage.input_tokens, outputTokens: body.usage.output_tokens };
+      } catch (err) {
+        if (attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, 30_000 * attempt));
+      }
+    }
+  };
+}
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const MAX_TRANSCRIPT_BYTES = 20_000_000;
+
+interface Candidate {
+  resume: Resume;
+  file: string;
+  project: string;
+}
+
+async function main(): Promise<void> {
+  const { values } = parseArgs({
+    options: {
+      projects: { type: "string" },
+      root: { type: "string", default: join(homedir(), ".claude/projects") },
+      split: { type: "string" },
+      limit: { type: "string", default: "60" },
+      pilot: { type: "boolean", default: false },
+      reader: { type: "string", default: "claude-sonnet-5-5" },
+      judge: { type: "string", default: "claude-sonnet-5-5" },
+      arms: { type: "string" },
+      "tail-tokens": { type: "string", default: "100000" },
+      label: { type: "string" },
+      "price-in": { type: "string" },
+      "price-out": { type: "string" },
+    },
+  });
+  const projects = (values.projects ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+  const limit = values.pilot ? 5 : Number(values.limit);
+  const tailTokens = Number(values["tail-tokens"]);
+  if (projects.length === 0 || !Number.isInteger(limit) || limit < 1 || !Number.isInteger(tailTokens) || tailTokens < 1) {
+    console.error(
+      "usage: eval:resume-probe --projects=<dir>,... [--root DIR] [--split dev] [--limit 60 | --pilot] [--reader MODEL] [--judge MODEL] [--arms <module>] [--tail-tokens N] [--label NAME] [--price-in USD/Mtok --price-out USD/Mtok]",
+    );
+    process.exit(2);
+  }
+  const split = openSplit(values.split, "resume-probe");
+  const arms: Arm[] = values.arms ? ((await import(pathToFileURL(resolve(values.arms)).href)) as { default: Arm[] }).default : [];
+  const label = values.label ?? (values.pilot ? `pilot-${values.reader}` : "run");
+  const outDir = join(REPO_ROOT, "tmp/eval-resume-probe", label);
+  mkdirSync(outDir, { recursive: true });
+  const reader = anthropicReader(values.reader as string);
+  const judge = cachedJudge(async (system, user) => (await anthropicReader(values.judge as string)(system, user)).text, join(outDir, "verdicts.ndjson"));
+
+  const candidates: Candidate[] = [];
+  const transcripts = new Map<string, Entry[]>();
+  for (const dir of projects) {
+    const path = join(values.root as string, dir);
+    if (!existsSync(path)) throw new Error(`no such project directory: ${path}`);
+    for (const name of readdirSync(path).filter(isMainTranscriptName)) {
+      const file = join(path, name);
+      if (statSync(file).size > MAX_TRANSCRIPT_BYTES) continue;
+      const entries = parseEntries(readFileSync(file, "utf8"));
+      const found = findResumes(entries, basename(name, ".jsonl"));
+      if (found.length) transcripts.set(file, entries);
+      for (const resume of found) candidates.push({ resume, file, project: dir });
+    }
+  }
+  const inSplit = selectSplit("resume-probe", candidates, split, (c) => c.resume.id, (c) => c.project);
+  const keyed = inSplit.filter((c) => postResumeKey(transcripts.get(c.file)!, c.resume.index) !== null);
+  const excluded = inSplit.length - keyed.length;
+  const cohort = [...keyed].sort((a, b) => sha256(a.resume.id).localeCompare(sha256(b.resume.id))).slice(0, limit);
+  console.log(`${candidates.length} resumes, ${inSplit.length} in split ${split}, ${excluded} excluded with nothing after them, ${cohort.length} in cohort`);
+
+  const rowsPath = join(outDir, "rows.ndjson");
+  const rows = repairNdjson<ResumeRow>(rowsPath);
+  const wanted = [CONTROL, ...arms.map((a) => a.name)];
+  const done = new Set(rows.map((r) => r.id));
+  if (rows.some((r) => r.arms.map((a) => a.arm).join() !== wanted.join())) throw new Error(`${rowsPath} holds rows for other arms; use another --label`);
+  const started = Date.now();
+  for (const c of cohort) {
+    if (done.has(c.resume.id)) continue;
+    const row = await runResume({ resume: c.resume, entries: transcripts.get(c.file)!, arms, reader, judge, tailTokens });
+    if (!row) continue;
+    appendDurable(rowsPath, row);
+    rows.push(row);
+    console.log(`${rows.length}/${cohort.length} ${c.resume.id}`);
+  }
+  const inputTokens = rows.reduce((n, r) => n + r.usage.inputTokens, 0);
+  const outputTokens = rows.reduce((n, r) => n + r.usage.outputTokens, 0);
+  const priceIn = values["price-in"] === undefined ? undefined : Number(values["price-in"]);
+  const priceOut = values["price-out"] === undefined ? undefined : Number(values["price-out"]);
+  const tally = (arm: string) => {
+    const v = rows.map((r) => r.arms.find((a) => a.arm === arm)!.verdict);
+    return { correct: v.filter((x) => x.correct).length, invented: v.filter((x) => x.invented).length, missed: v.filter((x) => x.missed).length };
+  };
+  const summary = {
+    label,
+    split,
+    reader: values.reader,
+    judge: values.judge,
+    candidates: candidates.length,
+    excluded,
+    resumes: rows.length,
+    inputTokens,
+    outputTokens,
+    costUsd: priceIn !== undefined && priceOut !== undefined ? (inputTokens * priceIn + outputTokens * priceOut) / 1e6 : null,
+    wallMsThisRun: Date.now() - started,
+    arms: Object.fromEntries(wanted.map((a) => [a, tally(a)])),
+    decision: arms.length === 1
+      ? decideTreatment(rows.map((r) => ({ control: r.arms[0].verdict, treatment: r.arms[1].verdict })))
+      : null,
+  };
+  writeJsonAtomic(join(outDir, "summary.json"), summary);
+  console.log(JSON.stringify(summary, null, 2));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}
