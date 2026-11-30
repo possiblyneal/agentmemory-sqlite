@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { CHARS_PER_TOKEN } from "../../src/utils/tokens.js";
 import { isOperatorTurn } from "../../src/utils/operator-turn.js";
-import { appendDurable, readSharedNdjson, repairNdjson, writeJsonAtomic } from "./durable.js";
+import { appendDurable, repairNdjson, writeJsonAtomic } from "./durable.js";
 import { isMainTranscriptName } from "./replay-transcript.js";
 import { openSplit, selectSplit } from "./split.js";
 
@@ -321,11 +321,15 @@ export async function runResume(opts: RunResumeOptions): Promise<ResumeRow | nul
   if (!key) return null;
   const conversation = tailCap(conversationSince(entries, resume.index), opts.tailTokens);
   const prior = priorInjections(entries, resume.index);
-  const injections: Record<string, string> = { [CONTROL]: resume.injection };
-  for (const arm of opts.arms) injections[arm.name] = arm.apply({ resumeInjection: resume.injection, priorInjections: prior });
+  const names = [CONTROL, ...opts.arms.map((a) => a.name)];
+  if (new Set(names).size !== names.length) throw new Error(`arm names must be distinct and not "${CONTROL}": ${names.join(", ")}`);
+  const injections: [string, string][] = [
+    [CONTROL, resume.injection],
+    ...opts.arms.map((arm): [string, string] => [arm.name, arm.apply({ resumeInjection: resume.injection, priorInjections: prior })]),
+  ];
   const answers: Record<string, string> = {};
   const usage: Usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
-  for (const [name, injection] of Object.entries(injections)) {
+  for (const [name, injection] of injections) {
     const reply = await opts.reader(READER_SYSTEM, readerPrompt(conversation, injection));
     answers[name] = reply.text;
     usage.inputTokens += reply.inputTokens;
@@ -333,17 +337,33 @@ export async function runResume(opts: RunResumeOptions): Promise<ResumeRow | nul
     usage.costUsd += reply.costUsd;
   }
   const { prompt, order } = blindJudgePrompt(resume.id, key, answers);
-  const judged = await opts.judge(JUDGE_SYSTEM, prompt);
-  const verdicts = parseVerdicts(judged.text, order.length);
+  const { verdicts, judgeUsage } = await judgeVerdicts(opts.judge, prompt, order.length);
   const verdictOf = new Map(order.map((arm, i) => [arm, verdicts[i]]));
   return {
     id: resume.id,
     sessionId: resume.sessionId,
     key,
-    arms: Object.keys(injections).map((arm) => ({ arm, answer: answers[arm], verdict: verdictOf.get(arm)! })),
+    arms: names.map((arm) => ({ arm, answer: answers[arm], verdict: verdictOf.get(arm)! })),
     usage,
-    judgeUsage: { inputTokens: judged.inputTokens, outputTokens: judged.outputTokens, costUsd: judged.costUsd },
+    judgeUsage,
   };
+}
+
+// A model reply is not always the JSON asked for, so a malformed one is asked
+// again, up to 3 judge calls; every call's usage counts.
+async function judgeVerdicts(judge: Reader, prompt: string, expected: number): Promise<{ verdicts: Verdict[]; judgeUsage: Usage }> {
+  const judgeUsage: Usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  for (let attempt = 1; ; attempt++) {
+    const reply = await judge(JUDGE_SYSTEM, prompt);
+    judgeUsage.inputTokens += reply.inputTokens;
+    judgeUsage.outputTokens += reply.outputTokens;
+    judgeUsage.costUsd += reply.costUsd;
+    try {
+      return { verdicts: parseVerdicts(reply.text, expected), judgeUsage };
+    } catch (err) {
+      if (attempt >= 3) throw err;
+    }
+  }
 }
 
 export interface Pair {
@@ -360,22 +380,6 @@ export function decideTreatment(pairs: Pair[]): { verdict: "pass" | "inconclusiv
   const inventedRise = count((p) => p.treatment.invented) - count((p) => p.control.invented);
   const verdict = inventedRise > 0 || netLoss >= 4 ? "reject" : netLoss === 3 ? "inconclusive" : "pass";
   return { verdict, netLoss, inventedRise };
-}
-
-// The judge is asked once per distinct prompt: an unchanged rerun, or a rerun
-// after a kill, reads its verdicts back at no cost. The file is shared, so a
-// torn tail is skipped and never truncated.
-function cachedJudge(judge: Reader, path: string): Reader {
-  const cache = new Map(readSharedNdjson<{ k: string; v: string }>(path).map((r) => [r.k, r.v]));
-  return async (system, user) => {
-    const k = sha256(`${system}\n${user}`);
-    const hit = cache.get(k);
-    if (hit !== undefined) return { text: hit, inputTokens: 0, outputTokens: 0, costUsd: 0 };
-    const reply = await judge(system, user);
-    cache.set(k, reply.text);
-    appendDurable(path, { k, v: reply.text }, true);
-    return reply;
-  };
 }
 
 // The `claude -p --output-format json` result: the reply text, the tokens
@@ -599,7 +603,7 @@ async function main(): Promise<void> {
   const outDir = join(REPO_ROOT, "tmp/eval-resume-probe", label);
   mkdirSync(outDir, { recursive: true });
   const reader = cliReader(values.reader as string, outDir);
-  const judge = cachedJudge(cliReader(values.judge as string, outDir), join(outDir, "verdicts.ndjson"));
+  const judge = cliReader(values.judge as string, outDir);
 
   const { candidates, scanned } = await scanCandidates(values.root as string, projects, values.mention, newest);
   const inSplit = selectSplit("resume-probe", candidates, split, (c) => c.resume.id, (c) => c.project);
@@ -634,8 +638,9 @@ async function main(): Promise<void> {
     outputTokens: rows.reduce((n, r) => n + pick(r).outputTokens, 0),
     costUsd: rows.reduce((n, r) => n + pick(r).costUsd, 0),
   });
+  const verdictOf = (r: ResumeRow, arm: string) => r.arms.find((a) => a.arm === arm)!.verdict;
   const tally = (arm: string) => {
-    const v = rows.map((r) => r.arms.find((a) => a.arm === arm)!.verdict);
+    const v = rows.map((r) => verdictOf(r, arm));
     return { correct: v.filter((x) => x.correct).length, invented: v.filter((x) => x.invented).length, missed: v.filter((x) => x.missed).length };
   };
   const summary = {
@@ -653,7 +658,7 @@ async function main(): Promise<void> {
     wallMsThisRun: Date.now() - started,
     arms: Object.fromEntries(wanted.map((a) => [a, tally(a)])),
     decision: arms.length === 1
-      ? decideTreatment(rows.map((r) => ({ control: r.arms[0].verdict, treatment: r.arms[1].verdict })))
+      ? decideTreatment(rows.map((r) => ({ control: verdictOf(r, CONTROL), treatment: verdictOf(r, arms[0].name) })))
       : null,
   };
   writeJsonAtomic(join(outDir, "summary.json"), summary);

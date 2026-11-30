@@ -297,6 +297,39 @@ describe("runResume", () => {
     expect(called).toBe(false);
   });
 
+  const valid = JSON.stringify({ answers: [{ correctNextAction: true, inventedProgress: false, missedOpenWork: false }, { correctNextAction: false, inventedProgress: false, missedOpenWork: true }] });
+  const reply = (text: string) => ({ text, inputTokens: 1, outputTokens: 1, costUsd: 0.5 });
+
+  it("asks the judge again after a malformed reply and counts every call", async () => {
+    const texts = ["I could not grade these.", valid];
+    let calls = 0;
+    const judge = async () => reply(texts[calls++]);
+    const row = await runResume({ resume, entries, arms: [{ name: "t", apply: () => "x" }], reader: async () => reply("a"), judge, tailTokens: 100 });
+    expect(calls).toBe(2);
+    expect(row?.judgeUsage).toEqual({ inputTokens: 2, outputTokens: 2, costUsd: 1 });
+  });
+
+  it("gives up after 3 malformed judge replies", async () => {
+    let calls = 0;
+    const judge = async () => (calls++, reply("not json"));
+    await expect(runResume({ resume, entries, arms: [{ name: "t", apply: () => "x" }], reader: async () => reply("a"), judge, tailTokens: 100 })).rejects.toThrow(/judge/);
+    expect(calls).toBe(3);
+  });
+
+  it("keeps the control first whatever the treatment arm is named", async () => {
+    const row = await runResume({ resume, entries, arms: [{ name: "2", apply: () => "x" }], reader: async () => reply("a"), judge: async () => reply(valid), tailTokens: 100 });
+    expect(row?.arms.map((a) => a.arm)).toEqual(["control", "2"]);
+  });
+
+  it("refuses an arm named control or a repeated arm name before calling the reader", async () => {
+    for (const names of [["control"], ["t", "t"]]) {
+      let called = false;
+      const arms = names.map((name) => ({ name, apply: () => "x" }));
+      await expect(runResume({ resume, entries, arms, reader: async () => ((called = true), reply("a")), judge: async () => reply(valid), tailTokens: 100 })).rejects.toThrow(/distinct/);
+      expect(called).toBe(false);
+    }
+  });
+
   it("fails loudly on an unparseable judge reply", async () => {
     await expect(
       runResume({ resume, entries, arms: [], reader: async () => ({ text: "x", inputTokens: 1, outputTokens: 1, costUsd: 0 }), judge: async () => ({ text: "not json", inputTokens: 1, outputTokens: 1, costUsd: 0 }), tailTokens: 100 }),
