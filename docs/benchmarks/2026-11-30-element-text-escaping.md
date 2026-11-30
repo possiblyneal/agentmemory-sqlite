@@ -36,4 +36,4 @@ git checkout 47a5914d && npm run build && npm run eval:gate && npm run eval:codi
 
 ## Notes
 
-Test: `test/prompt-context.test.ts` asserts quotes render literally, markup still escapes, and a narrative with `</agentmemory-relevant-context>` cannot close the block. The decision rule's size clause is met in direction (chars fall on every measure) but at 3.6% on the rebuilt corpus, not 4.5%; the verdict is kept because the change is content-identical for the model and moves no gated metric.
+Test: `test/prompt-context.test.ts` asserts quotes render literally, markup still escapes, and a narrative with `</agentmemory-relevant-context>` cannot close the block. The decision rule's size clause (about 4.5%) was missed: chars fell 3.57% on the rebuilt corpus. It was waived after the result, since the change is content-identical for the model and moves no gated metric. Control p95 was not recorded, so the latency comparison covers the treatment arm only.

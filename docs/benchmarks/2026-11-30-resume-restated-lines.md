@@ -69,7 +69,7 @@ Cohort: the first 60 usable dev resumes ordered by sha256 of the resume id; hold
 
 ```
 npm run eval:resume-restated -- --mention agentmemory- --newest 2500 --limit 60
-npm run eval:resume-probe -- --projects=<dir> --mention agentmemory- --newest 2500 --limit 60 --label h11-610 --arms eval/runner/resume-restated.ts
+npm run eval:resume-probe -- --mention agentmemory- --newest 2500 --limit 60 --label h11-610 --arms eval/runner/resume-restated.ts
 ```
 
 ## Notes
