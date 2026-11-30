@@ -362,6 +362,10 @@ Measures whether commit, PR and issue text adds Recall value. `npm run eval:exte
 
 Tested in `test/eval-resume-probe.test.ts` and `test/eval-resume-restated.test.ts`.
 
+### Exact-decision control (#596)
+
+`npx tsx eval/runner/exact-decision-control.ts --from <save checkpoints> --baseline <probe scores.ndjson> --out <dir> --mode front|append --projects a,b --root DIR` copies a save pass's checkpoints and writes each missed key decision (`not-in-summary` or `beyond-render-cap` in a `--attribute` probe) into its origin Session's Summary, only when the source input appears in that Session's Observations. `front` is the upper bound, `append` puts it after the Summary's own decisions. Probe the copy with the baseline's flags and `eval:compare` it against the baseline; nothing else changes. Scorecard: `docs/benchmarks/2026-11-30-exact-decision-control.md`.
+
 ## Kill safety
 
 Every runner survives being killed at any instant, a power cut included, and a rerun starts from what it left. State lives under the repo's `tmp/` or `eval/reports/`, never `/tmp`. The shared helpers are in `runner/durable.ts`: whole-file state (`manifest.json`, `run.json`, `summary.json`, the decision key, `meta.json`) is written to a `.partial` file, fsynced, renamed into place, and the directory fsynced; an ndjson row (`scores.ndjson`, the verdict cache, fold-drift's checkpoint file) is appended and fsynced when its unit finishes; an ndjson reader drops a torn last line (a torn line anywhere else is an error) and `--resume` cuts it off before appending. A unit cut off midway reruns from its start. Tested in `test/eval-durable.test.ts`.
