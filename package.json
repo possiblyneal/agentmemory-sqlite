@@ -43,6 +43,7 @@
     "eval:external-compare": "tsx eval/runner/compare-external.ts",
     "eval:fold-drift": "tsx eval/runner/fold-drift.ts",
     "eval:resume-probe": "tsx eval/runner/resume-probe.ts",
+    "eval:resume-restated": "tsx eval/runner/resume-restated-measure.ts",
     "eval:arm": "tsx eval/runner/arm.ts",
     "eval:compare": "tsx eval/runner/compare.ts",
     "eval:gate": "tsx eval/runner/coding-life.ts --gate eval/baselines/coding-agent-life-v2.json",

@@ -426,11 +426,39 @@ function cliReader(model: string, dir: string): Reader {
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
-interface Candidate {
+export interface Candidate {
   resume: Resume;
   usable: boolean;
   file: string;
   project: string;
+}
+
+export async function scanCandidates(root: string, projects: string[], mention: string | undefined, newest: number): Promise<{ candidates: Candidate[]; scanned: number }> {
+  const candidates: Candidate[] = [];
+  const files: { dir: string; name: string; mtime: number }[] = [];
+  for (const dir of projects.length ? projects : readdirSync(root)) {
+    const path = join(root, dir);
+    if (!existsSync(path)) throw new Error(`no such project directory: ${path}`);
+    for (const name of readdirSync(path).filter(isMainTranscriptName)) files.push({ dir, name, mtime: statSync(join(path, name)).mtimeMs });
+  }
+  files.sort((x, y) => y.mtime - x.mtime);
+  let scanned = 0;
+  for (const { dir, name } of files) {
+    if (scanned >= newest) break;
+    const file = join(root, dir, name);
+    let mentioned = !mention;
+    let resumed = false;
+    for await (const line of createInterface({ input: createReadStream(file, "utf8"), crlfDelay: Infinity })) {
+      if (!mentioned && line.includes(mention as string)) mentioned = true;
+      if (!resumed && line.includes("SessionStart:resume")) resumed = true;
+      if (mentioned && resumed) break;
+    }
+    if (!mentioned) continue;
+    scanned++;
+    if (!resumed) continue;
+    for (const c of resumeCandidates(await readEntries(file), basename(name, ".jsonl"))) candidates.push({ ...c, file, project: dir });
+  }
+  return { candidates, scanned };
 }
 
 async function main(): Promise<void> {
@@ -468,31 +496,7 @@ async function main(): Promise<void> {
   const reader = cliReader(values.reader as string, outDir);
   const judge = cachedJudge(cliReader(values.judge as string, outDir), join(outDir, "verdicts.ndjson"));
 
-  const candidates: Candidate[] = [];
-  const root = values.root as string;
-  const files: { dir: string; name: string; mtime: number }[] = [];
-  for (const dir of projects.length ? projects : readdirSync(root)) {
-    const path = join(root, dir);
-    if (!existsSync(path)) throw new Error(`no such project directory: ${path}`);
-    for (const name of readdirSync(path).filter(isMainTranscriptName)) files.push({ dir, name, mtime: statSync(join(path, name)).mtimeMs });
-  }
-  files.sort((x, y) => y.mtime - x.mtime);
-  let scanned = 0;
-  for (const { dir, name } of files) {
-    if (scanned >= newest) break;
-    const file = join(root, dir, name);
-    let mentioned = !values.mention;
-    let resumed = false;
-    for await (const line of createInterface({ input: createReadStream(file, "utf8"), crlfDelay: Infinity })) {
-      if (!mentioned && line.includes(values.mention as string)) mentioned = true;
-      if (!resumed && line.includes("SessionStart:resume")) resumed = true;
-      if (mentioned && resumed) break;
-    }
-    if (!mentioned) continue;
-    scanned++;
-    if (!resumed) continue;
-    for (const c of resumeCandidates(await readEntries(file), basename(name, ".jsonl"))) candidates.push({ ...c, file, project: dir });
-  }
+  const { candidates, scanned } = await scanCandidates(values.root as string, projects, values.mention, newest);
   const inSplit = selectSplit("resume-probe", candidates, split, (c) => c.resume.id, (c) => c.project);
   const keyed = inSplit.filter((c) => c.usable);
   const excluded = inSplit.length - keyed.length;
