@@ -359,6 +359,23 @@ describe("runCli", () => {
     expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
   });
 
+  it("kills the command's descendants too, and rejects promptly though one held its pipes", async () => {
+    const pidFile = join(mkdtempSync(join(tmpdir(), "resume-probe-cli-")), "pid");
+    const started = Date.now();
+    await expect(runCli("sh", ["-c", `sleep 30 & echo $! > ${pidFile}; wait`], "", 500)).rejects.toThrow(/500 ms/);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    await expect.poll(alive, { timeout: 3_000 }).toBe(false);
+  });
+
   it("drains stderr so a command that writes much of it still finishes", async () => {
     const script = `process.stderr.write("e".repeat(1_000_000), () => process.stdout.write("ok"))`;
     await expect(runCli(node, ["-e", script], "", 10_000)).resolves.toBe("ok");

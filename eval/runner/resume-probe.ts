@@ -401,28 +401,37 @@ export function parseCliResult(stdout: string): ReaderReply {
 const CLI_DEADLINE_MS = 600_000;
 
 // A child that writes much to stderr would block on a full pipe, so stderr is
-// drained and its tail reported. The deadline kills a hung child and rejects
-// once it has exited, so a retry never runs beside it.
+// drained and its tail reported. The command runs as its own process group:
+// the deadline kills the whole group, so no descendant keeps running or holds
+// the pipes open, and rejects once the command has exited, so a retry never
+// runs beside it.
 export function runCli(command: string, args: string[], input: string, deadlineMs: number): Promise<string> {
   return new Promise<string>((done, fail) => {
-    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], detached: true });
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
     }, deadlineMs);
     let out = "";
     let err = "";
+    const detail = () => `stdout: ${out.slice(0, 200)} stderr: ${err.slice(-500)}`;
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (err = (err + d).slice(-2000)));
     child.stdin.on("error", fail);
     child.on("error", fail);
-    child.on("close", (code) => {
+    child.on("exit", () => {
       clearTimeout(timer);
-      const detail = `stdout: ${out.slice(0, 200)} stderr: ${err.slice(-500)}`;
-      if (timedOut) fail(new Error(`${command} passed its ${deadlineMs} ms deadline; ${detail}`));
-      else if (code === 0) done(out);
-      else fail(new Error(`${command} exited ${code}; ${detail}`));
+      if (timedOut) fail(new Error(`${command} passed its ${deadlineMs} ms deadline; ${detail()}`));
+    });
+    child.on("close", (code) => {
+      if (timedOut) return;
+      if (code === 0) done(out);
+      else fail(new Error(`${command} exited ${code}; ${detail()}`));
     });
     child.stdin.end(input);
   });
