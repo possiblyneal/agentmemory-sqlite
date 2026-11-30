@@ -402,13 +402,14 @@ const CLI_DEADLINE_MS = 600_000;
 
 // A child that writes much to stderr would block on a full pipe, so stderr is
 // drained and its tail reported. The command runs as its own process group:
-// the deadline kills the whole group, so no descendant keeps running or holds
-// the pipes open, and rejects once the command has exited, so a retry never
-// runs beside it.
+// the deadline, which runs until the pipes close, kills the whole group, so no
+// descendant keeps running or holds the pipes open, and rejects once the
+// command has exited, so a retry never runs beside it.
 export function runCli(command: string, args: string[], input: string, deadlineMs: number): Promise<string> {
   return new Promise<string>((done, fail) => {
     const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], detached: true });
     let timedOut = false;
+    let exited = false;
     const timer = setTimeout(() => {
       timedOut = true;
       try {
@@ -416,6 +417,7 @@ export function runCli(command: string, args: string[], input: string, deadlineM
       } catch {
         child.kill("SIGKILL");
       }
+      if (exited) fail(new Error(`${command} passed its ${deadlineMs} ms deadline; ${detail()}`));
     }, deadlineMs);
     let out = "";
     let err = "";
@@ -425,10 +427,11 @@ export function runCli(command: string, args: string[], input: string, deadlineM
     child.stdin.on("error", fail);
     child.on("error", fail);
     child.on("exit", () => {
-      clearTimeout(timer);
+      exited = true;
       if (timedOut) fail(new Error(`${command} passed its ${deadlineMs} ms deadline; ${detail()}`));
     });
     child.on("close", (code) => {
+      clearTimeout(timer);
       if (timedOut) return;
       if (code === 0) done(out);
       else fail(new Error(`${command} exited ${code}; ${detail()}`));
