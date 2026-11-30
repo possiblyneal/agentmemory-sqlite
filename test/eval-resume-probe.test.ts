@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -7,8 +7,9 @@ import {
   blindJudgePrompt,
   conversationSince,
   decideTreatment,
+  cohortRows,
   findResumes,
-  freezeCohort,
+  openCohort,
   parseCliResult,
   parseEntries,
   postResumeKey,
@@ -21,6 +22,7 @@ import {
   type Arm,
   type Candidate,
   type Entry,
+  type ResumeRow,
 } from "../eval/runner/resume-probe.js";
 
 const hook = (hookName: string, content: string): Entry => ({
@@ -300,21 +302,46 @@ describe("runResume", () => {
   });
 });
 
-describe("freezeCohort", () => {
-  const cand = (id: string): Candidate => ({ resume: { id } as Candidate["resume"], usable: true, file: `${id}.jsonl`, project: "p" });
-  const dir = () => mkdtempSync(join(tmpdir(), "resume-probe-cohort-"));
+describe("openCohort", () => {
+  const options = { root: "/r", projects: [], mention: "m", newest: "2500", split: "dev", limit: 1 };
+  const transcript = (dir: string, name: string, entries: Entry[]) => {
+    const file = join(dir, `${name}.jsonl`);
+    writeFileSync(file, entries.map((e) => JSON.stringify(e)).join("\n"));
+    return file;
+  };
+  const resumed = [user("start"), say("ok"), hook("SessionStart:resume", "first"), user("carry on with the parser"), say("done")];
+  const setup = async () => {
+    const dir = mkdtempSync(join(tmpdir(), "resume-probe-cohort-"));
+    const file = transcript(dir, "s1", resumed);
+    const fresh = resumeCandidates(resumed, "s1").map((c) => ({ ...c, file, project: "p" }));
+    const path = join(dir, "cohort.json");
+    expect((await openCohort(path, options, fresh)).map((c) => c.resume.id)).toEqual(["s1:2"]);
+    return { dir, file, path };
+  };
 
-  it("keeps the first run's cohort when a restart would select another", () => {
-    const path = join(dir(), "cohort.json");
-    const all = [cand("a"), cand("b"), cand("c")];
-    expect(freezeCohort(path, [all[0]], all).map((c) => c.resume.id)).toEqual(["a"]);
-    expect(freezeCohort(path, [all[1]], all).map((c) => c.resume.id)).toEqual(["a"]);
+  it("resumes the frozen cohort from its transcripts when a grown store's scan no longer selects it", async () => {
+    const { path, file } = await setup();
+    const cohort = await openCohort(path, options, []);
+    expect(cohort.map((c) => [c.resume.id, c.file, c.project, c.usable])).toEqual([["s1:2", file, "p", true]]);
   });
 
-  it("refuses a restart that can no longer find a frozen resume", () => {
-    const path = join(dir(), "cohort.json");
-    freezeCohort(path, [cand("a")], [cand("a")]);
-    expect(() => freezeCohort(path, [cand("b")], [cand("b")])).toThrow(/a/);
+  it("refuses a restart with other selection options", async () => {
+    const { path } = await setup();
+    await expect(openCohort(path, { ...options, limit: 60 }, [])).rejects.toThrow(/frozen with/);
+  });
+
+  it("refuses a restart whose transcript no longer holds a frozen resume", async () => {
+    const { path, file } = await setup();
+    writeFileSync(file, [user("start"), say("ok")].map((e) => JSON.stringify(e)).join("\n"));
+    await expect(openCohort(path, options, [])).rejects.toThrow(/s1:2/);
+  });
+});
+
+describe("cohortRows", () => {
+  it("keeps only rows of the cohort, dropping an earlier cohort's", () => {
+    const row = (id: string) => ({ id }) as ResumeRow;
+    const cohort = [{ resume: { id: "b" } } as Candidate];
+    expect(cohortRows([row("a"), row("b")], cohort).map((r) => r.id)).toEqual(["b"]);
   });
 });
 
@@ -325,8 +352,20 @@ describe("runCli", () => {
     await expect(runCli(node, ["-e", "process.stdin.pipe(process.stdout)"], "hi", 10_000)).resolves.toBe("hi");
   });
 
-  it("rejects, rather than hanging, when the command passes its deadline", async () => {
-    await expect(runCli(node, ["-e", "setTimeout(() => {}, 60_000)"], "", 200)).rejects.toThrow(/200 ms/);
+  it("kills the command and rejects, rather than hanging, when it passes its deadline", async () => {
+    const pidFile = join(mkdtempSync(join(tmpdir(), "resume-probe-cli-")), "pid");
+    const script = `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 60_000)`;
+    await expect(runCli(node, ["-e", script], "", 500)).rejects.toThrow(/500 ms/);
+    expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
+  });
+
+  it("drains stderr so a command that writes much of it still finishes", async () => {
+    const script = `process.stderr.write("e".repeat(1_000_000), () => process.stdout.write("ok"))`;
+    await expect(runCli(node, ["-e", script], "", 10_000)).resolves.toBe("ok");
+  });
+
+  it("reports the end of stderr when the command fails", async () => {
+    await expect(runCli(node, ["-e", `console.error("boom"); process.exit(1)`], "", 10_000)).rejects.toThrow(/boom/);
   });
 
   it("rejects, rather than crashing, when the command exits before reading a large prompt", async () => {

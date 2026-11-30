@@ -400,21 +400,29 @@ export function parseCliResult(stdout: string): ReaderReply {
 
 const CLI_DEADLINE_MS = 600_000;
 
+// A child that writes much to stderr would block on a full pipe, so stderr is
+// drained and its tail reported. The deadline kills a hung child and rejects
+// once it has exited, so a retry never runs beside it.
 export function runCli(command: string, args: string[], input: string, deadlineMs: number): Promise<string> {
   return new Promise<string>((done, fail) => {
     const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGKILL");
-      fail(new Error(`${command} passed its ${deadlineMs} ms deadline`));
     }, deadlineMs);
     let out = "";
+    let err = "";
     child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err = (err + d).slice(-2000)));
     child.stdin.on("error", fail);
     child.on("error", fail);
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) done(out);
-      else fail(new Error(`${command} exited ${code}: ${out.slice(0, 200)}`));
+      const detail = `stdout: ${out.slice(0, 200)} stderr: ${err.slice(-500)}`;
+      if (timedOut) fail(new Error(`${command} passed its ${deadlineMs} ms deadline; ${detail}`));
+      else if (code === 0) done(out);
+      else fail(new Error(`${command} exited ${code}; ${detail}`));
     });
     child.stdin.end(input);
   });
@@ -476,19 +484,48 @@ export async function scanCandidates(root: string, projects: string[], mention: 
   return { candidates, scanned };
 }
 
-// The first run's cohort is the run's cohort: a restart whose scan or split
-// selects differently still scores, tallies and decides the same resumes.
-export function freezeCohort(path: string, cohort: Candidate[], all: Candidate[]): Candidate[] {
+export interface CohortOptions {
+  root: string;
+  projects: string[];
+  mention: string | null;
+  newest: string | null;
+  split: string;
+  limit: number;
+}
+
+interface FrozenCohort {
+  options: CohortOptions;
+  resumes: { id: string; file: string; project: string }[];
+}
+
+// The first run's cohort is the run's cohort. A restart re-reads each frozen
+// resume from its own transcript, so a store that grew since (a new
+// transcript moving the --newest window or the split) still resumes the same
+// resumes; it refuses other options, or a resume whose transcript lost it.
+export async function openCohort(path: string, options: CohortOptions, fresh: Candidate[]): Promise<Candidate[]> {
   if (!existsSync(path)) {
-    writeJsonAtomic(path, cohort.map((c) => c.resume.id));
-    return cohort;
+    const frozen: FrozenCohort = { options, resumes: fresh.map((c) => ({ id: c.resume.id, file: c.file, project: c.project })) };
+    writeJsonAtomic(path, frozen);
+    return fresh;
   }
-  const byId = new Map(all.map((c) => [c.resume.id, c]));
-  return (JSON.parse(readFileSync(path, "utf8")) as string[]).map((id) => {
-    const c = byId.get(id);
-    if (!c) throw new Error(`${path} names resume ${id}, which this scan no longer finds; use another --label`);
-    return c;
-  });
+  const frozen = JSON.parse(readFileSync(path, "utf8")) as FrozenCohort;
+  if (JSON.stringify(frozen.options) !== JSON.stringify(options)) {
+    throw new Error(`${path} was frozen with ${JSON.stringify(frozen.options)}, not ${JSON.stringify(options)}; rerun with those options or use another --label`);
+  }
+  const byFile = new Map<string, ResumeCandidate[]>();
+  const cohort: Candidate[] = [];
+  for (const { id, file, project } of frozen.resumes) {
+    if (!byFile.has(file)) byFile.set(file, existsSync(file) ? resumeCandidates(await readEntries(file), basename(file, ".jsonl")) : []);
+    const found = byFile.get(file)!.find((c) => c.resume.id === id && c.usable);
+    if (!found) throw new Error(`${path} names resume ${id} in ${file}, which no longer holds it; use another --label`);
+    cohort.push({ ...found, file, project });
+  }
+  return cohort;
+}
+
+export function cohortRows(rows: ResumeRow[], cohort: Candidate[]): ResumeRow[] {
+  const ids = new Set(cohort.map((c) => c.resume.id));
+  return rows.filter((r) => ids.has(r.id));
 }
 
 async function main(): Promise<void> {
@@ -530,10 +567,10 @@ async function main(): Promise<void> {
   const inSplit = selectSplit("resume-probe", candidates, split, (c) => c.resume.id, (c) => c.project);
   const keyed = inSplit.filter((c) => c.usable);
   const excluded = inSplit.length - keyed.length;
-  const cohort = freezeCohort(
+  const cohort = await openCohort(
     join(outDir, "cohort.json"),
+    { root: values.root as string, projects, mention: values.mention ?? null, newest: values.newest ?? null, split, limit },
     [...keyed].sort((a, b) => sha256(a.resume.id).localeCompare(sha256(b.resume.id))).slice(0, limit),
-    keyed,
   );
   console.log(`${scanned} transcripts, ${candidates.length} resumes found, ${inSplit.length} in split ${split}, ${excluded} excluded with nothing after them, ${cohort.length} in cohort`);
 
@@ -541,8 +578,7 @@ async function main(): Promise<void> {
   const stored = repairNdjson<ResumeRow>(rowsPath);
   const wanted = [CONTROL, ...arms.map((a) => a.name)];
   if (stored.some((r) => r.arms.map((a) => a.arm).join() !== wanted.join())) throw new Error(`${rowsPath} holds rows for other arms; use another --label`);
-  const cohortIds = new Set(cohort.map((c) => c.resume.id));
-  const rows = stored.filter((r) => cohortIds.has(r.id));
+  const rows = cohortRows(stored, cohort);
   const done = new Set(rows.map((r) => r.id));
   const started = Date.now();
   let loaded: { file: string; entries: Entry[] } | undefined;
