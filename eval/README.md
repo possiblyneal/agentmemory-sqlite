@@ -359,7 +359,9 @@ Measures whether commit, PR and issue text adds Recall value. `npm run eval:exte
 - **Pilot.** `--pilot` runs 5 resumes with the control only; run it once per `--reader` (the judge stays `--judge`) and compare tokens, cost and wall time in `summary.json` before choosing the reader for the full run.
 - **Kill safety.** Each finished resume is appended to `tmp/eval-resume-probe/<label>/rows.ndjson` and the judge cache to `verdicts.ndjson`; a rerun with the same `--label` and arms skips finished resumes. `summary.json` holds the aggregates. Rows quote private transcripts; only aggregates reach `docs/`.
 
-Tested in `test/eval-resume-probe.test.ts`.
+- **#610 arm and char side.** `runner/resume-restated.ts` default-exports the `skip-restated` arm (`--arms eval/runner/resume-restated.ts`): the resume Injection reduced to its lines absent from every Injection since the last compaction, empty when none. Boilerplate is the fixed lines `src/functions/context.ts` emits (fence, preface, block headings with their instruction lines, the pinned-slot truncation marker) and blank lines; session and summary headings count as content. Lines match after trimming. `npm run eval:resume-restated -- --mention TEXT [--newest N]` (`runner/resume-restated-measure.ts`, no model calls) reports, over all resumes found, the dev-split usable resumes and the probe cohort, the share of non-boilerplate and of all chars removed and the arm's compute per resume, into `tmp/eval-resume-probe/<label>/restated.json`. The reader sees only the arm's text, not the earlier Injections the resumed context still holds, so the probe is pessimistic for a treatment that drops restated lines.
+
+Tested in `test/eval-resume-probe.test.ts` and `test/eval-resume-restated.test.ts`.
 
 ## Kill safety
 
