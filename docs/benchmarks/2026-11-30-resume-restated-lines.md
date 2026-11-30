@@ -63,13 +63,13 @@ Char drop at least 35% (fails: 25.1%) AND `decideTreatment` passes (fails: inven
 
 ## Methodology
 
-Cohort: the first 60 usable dev resumes ordered by sha256 of the resume id; holdout stays sealed. Settings: `--mention agentmemory- --newest 2500 --limit 60`, label `h11-610`, reader tail 100,000 tokens. The reader sees only the arm's text, not the earlier Injections that the resumed context still holds, so the probe is pessimistic for the treatment. Private rows, verdicts and excerpts stay under `tmp/eval-resume-probe/`.
+Cohort: the first 60 usable dev resumes ordered by sha256 of the resume id; holdout stays sealed. Settings: `--mention agentmemory- --newest 2500 --limit 60 --reader claude-opus-5-5`, label `h11-610`, reader tail 100,000 tokens. The reader sees only the arm's text, not the earlier Injections that the resumed context still holds, so the probe is pessimistic for the treatment. Private rows, verdicts and excerpts stay under `tmp/eval-resume-probe/`.
 
 ## Reproduce
 
 ```
 npm run eval:resume-restated -- --mention agentmemory- --newest 2500 --limit 60
-npm run eval:resume-probe -- --mention agentmemory- --newest 2500 --limit 60 --label h11-610 --arms eval/runner/resume-restated.ts
+npm run eval:resume-probe -- --mention agentmemory- --newest 2500 --limit 60 --label h11-610 --reader claude-opus-5-5 --arms eval/runner/resume-restated.ts
 ```
 
 ## Notes
