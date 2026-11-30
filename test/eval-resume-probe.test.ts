@@ -335,6 +335,12 @@ describe("openCohort", () => {
     writeFileSync(file, [user("start"), say("ok")].map((e) => JSON.stringify(e)).join("\n"));
     await expect(openCohort(path, options, [])).rejects.toThrow(/s1:2/);
   });
+
+  it("refuses a restart whose frozen resume is still there but has nothing after it", async () => {
+    const { path, file } = await setup();
+    writeFileSync(file, resumed.slice(0, 3).map((e) => JSON.stringify(e)).join("\n"));
+    await expect(openCohort(path, options, [])).rejects.toThrow(/s1:2/);
+  });
 });
 
 describe("cohortRows", () => {
