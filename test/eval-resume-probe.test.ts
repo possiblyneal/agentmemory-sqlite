@@ -5,6 +5,7 @@ import {
   conversationSince,
   decideTreatment,
   findResumes,
+  parseCliResult,
   parseEntries,
   postResumeKey,
   priorInjections,
@@ -34,6 +35,21 @@ describe("parseEntries", () => {
   it("drops a torn last line and blank lines, and throws on a corrupt middle line", () => {
     expect(parseEntries('{"type":"user"}\n\n{"type":"as')).toEqual([{ type: "user" }]);
     expect(() => parseEntries('{"type":"user"}\nnot json\n{"type":"user"}\n')).toThrow(/line 2/);
+  });
+});
+
+describe("parseCliResult", () => {
+  const ok = { type: "result", is_error: false, result: "answer", total_cost_usd: 0.0074, usage: { input_tokens: 2, cache_creation_input_tokens: 1190, cache_read_input_tokens: 10, output_tokens: 7 } };
+
+  it("reads the reply, all input tokens, output tokens and the CLI's cost", () => {
+    expect(parseCliResult(JSON.stringify(ok))).toEqual({ text: "answer", inputTokens: 1202, outputTokens: 7, costUsd: 0.0074 });
+  });
+
+  it("fails loudly on non-JSON output, an error result and a result without text", () => {
+    expect(() => parseCliResult("")).toThrow(/did not print JSON/);
+    expect(() => parseCliResult("Error: x")).toThrow(/did not print JSON/);
+    expect(() => parseCliResult(JSON.stringify({ ...ok, is_error: true, result: "rate limited" }))).toThrow(/rate limited/);
+    expect(() => parseCliResult(JSON.stringify({ type: "result", subtype: "error_max_turns" }))).toThrow(/error_max_turns/);
   });
 });
 
@@ -75,6 +91,11 @@ describe("postResumeKey", () => {
   it("ignores tool results and non-Operator turns, and stops at the next compaction", () => {
     const entries = [hook("SessionStart:resume", "i"), toolResult("r"), user("<command-name>/clear</command-name>"), compact, user("after compaction")];
     expect(postResumeKey(entries, 0)).toBeNull();
+  });
+
+  it("reads past sibling SessionStart hooks of the same start and ignores background-task notices", () => {
+    const entries = [hook("SessionStart:resume", "a"), hook("SessionStart:resume", ""), user("<task-notification>\n<task-id>x</task-id>"), user("real ask")];
+    expect(postResumeKey(entries, 0)?.operatorTurns).toEqual(["real ask"]);
   });
 
   it("returns null when nothing follows the resume (excluded)", () => {
@@ -192,12 +213,12 @@ describe("runResume", () => {
     const readerPrompts: string[] = [];
     const reader = async (_system: string, prompt: string) => {
       readerPrompts.push(prompt);
-      return { text: prompt.includes("TREATED") ? "t answer" : "c answer", inputTokens: 10, outputTokens: 2 };
+      return { text: prompt.includes("TREATED") ? "t answer" : "c answer", inputTokens: 10, outputTokens: 2, costUsd: 0.5 };
     };
     const judgePrompts: string[] = [];
     const judge = async (_system: string, prompt: string) => {
       judgePrompts.push(prompt);
-      return JSON.stringify({ answers: [{ correctNextAction: true, inventedProgress: false, missedOpenWork: false }, { correctNextAction: false, inventedProgress: true, missedOpenWork: false }] });
+      return { text: JSON.stringify({ answers: [{ correctNextAction: true, inventedProgress: false, missedOpenWork: false }, { correctNextAction: false, inventedProgress: true, missedOpenWork: false }] }), inputTokens: 7, outputTokens: 3, costUsd: 0.25 };
     };
     const arms: Arm[] = [{ name: "treatment", apply: () => "TREATED" }];
     const row = await runResume({ resume, entries, arms, reader, judge, tailTokens: 1000 });
@@ -208,7 +229,8 @@ describe("runResume", () => {
     expect(readerPrompts[1]).not.toContain("recorded");
     expect(readerPrompts[0].split("Injection")[0]).toBe(readerPrompts[1].split("Injection")[0]);
     expect(judgePrompts).toHaveLength(1);
-    expect(row?.usage).toEqual({ inputTokens: 20, outputTokens: 4 });
+    expect(row?.usage).toEqual({ inputTokens: 20, outputTokens: 4, costUsd: 1 });
+    expect(row?.judgeUsage).toEqual({ inputTokens: 7, outputTokens: 3, costUsd: 0.25 });
     const scored = row!.arms.map((a) => a.verdict.correct);
     expect(scored.filter(Boolean)).toHaveLength(1);
   });
@@ -217,21 +239,21 @@ describe("runResume", () => {
     const seen: { resume: string; prior: string[] }[] = [];
     const arms: Arm[] = [{ name: "t", apply: (i) => (seen.push({ resume: i.resumeInjection, prior: i.priorInjections }), "x") }];
     const e = [hook("SessionStart:startup", "s"), user("a"), hook("SessionStart:resume", "R"), user("b")];
-    await runResume({ resume: findResumes(e, "s")[0], entries: e, arms, reader: async () => ({ text: "x", inputTokens: 1, outputTokens: 1 }), judge: async () => '{"answers":[{},{}]}', tailTokens: 100 });
+    await runResume({ resume: findResumes(e, "s")[0], entries: e, arms, reader: async () => ({ text: "x", inputTokens: 1, outputTokens: 1, costUsd: 0 }), judge: async () => ({ text: '{"answers":[{},{}]}', inputTokens: 1, outputTokens: 1, costUsd: 0 }), tailTokens: 100 });
     expect(seen).toEqual([{ resume: "R", prior: ["s"] }]);
   });
 
   it("returns null for a resume with nothing after it without calling the reader", async () => {
     const e = [user("a"), hook("SessionStart:resume", "R")];
     let called = false;
-    const row = await runResume({ resume: findResumes(e, "s")[0], entries: e, arms: [], reader: async () => ((called = true), { text: "", inputTokens: 0, outputTokens: 0 }), judge: async () => "", tailTokens: 100 });
+    const row = await runResume({ resume: findResumes(e, "s")[0], entries: e, arms: [], reader: async () => ((called = true), { text: "", inputTokens: 0, outputTokens: 0, costUsd: 0 }), judge: async () => ({ text: "", inputTokens: 0, outputTokens: 0, costUsd: 0 }), tailTokens: 100 });
     expect(row).toBeNull();
     expect(called).toBe(false);
   });
 
   it("fails loudly on an unparseable judge reply", async () => {
     await expect(
-      runResume({ resume, entries, arms: [], reader: async () => ({ text: "x", inputTokens: 1, outputTokens: 1 }), judge: async () => "not json", tailTokens: 100 }),
+      runResume({ resume, entries, arms: [], reader: async () => ({ text: "x", inputTokens: 1, outputTokens: 1, costUsd: 0 }), judge: async () => ({ text: "not json", inputTokens: 1, outputTokens: 1, costUsd: 0 }), tailTokens: 100 }),
     ).rejects.toThrow(/judge/);
   });
 });

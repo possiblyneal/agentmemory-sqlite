@@ -1,12 +1,12 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { CHARS_PER_TOKEN } from "../../src/utils/tokens.js";
 import { isOperatorTurn } from "../../src/utils/operator-turn.js";
-import type { Complete } from "./decision-key.js";
 import { appendDurable, readSharedNdjson, repairNdjson, writeJsonAtomic } from "./durable.js";
 import { isMainTranscriptName } from "./replay-transcript.js";
 import { openSplit, selectSplit } from "./split.js";
@@ -41,6 +41,13 @@ export interface ReaderReply {
   text: string;
   inputTokens: number;
   outputTokens: number;
+  costUsd: number;
+}
+
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
 }
 export type Reader = (system: string, user: string) => Promise<ReaderReply>;
 
@@ -55,7 +62,8 @@ export interface ResumeRow {
   sessionId: string;
   key: PostResumeKey;
   arms: { arm: string; answer: string; verdict: Verdict }[];
-  usage: { inputTokens: number; outputTokens: number };
+  usage: Usage;
+  judgeUsage: Usage;
 }
 
 export const CONTROL = "control";
@@ -120,7 +128,7 @@ const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0,
 function operatorText(e: Entry): string | undefined {
   if (e.type !== "user" || e.isMeta === true || e.isCompactSummary === true || e.isSidechain === true) return undefined;
   const text = userText(e);
-  return text && isOperatorTurn(text) ? text : undefined;
+  return text && isOperatorTurn(text) && !/^<task-notification>/.test(text) ? text : undefined;
 }
 
 export function findResumes(entries: Entry[], sessionId: string): Resume[] {
@@ -149,8 +157,10 @@ export function findResumes(entries: Entry[], sessionId: string): Resume[] {
 export function postResumeKey(entries: Entry[], resumeIndex: number): PostResumeKey | null {
   const operatorTurns: string[] = [];
   const agentActions: string[] = [];
+  let started = false;
   for (const e of entries.slice(resumeIndex + 1)) {
-    if (isCompaction(e) || isSessionStart(e)) break;
+    if (e.type !== "attachment") started = true;
+    if (isCompaction(e) || (started && isSessionStart(e))) break;
     const typed = operatorText(e);
     if (typed !== undefined) {
       if (operatorTurns.length === MAX_OPERATOR_TURNS) break;
@@ -267,7 +277,7 @@ export interface RunResumeOptions {
   entries: Entry[];
   arms: Arm[];
   reader: Reader;
-  judge: Complete;
+  judge: Reader;
   tailTokens: number;
 }
 
@@ -283,15 +293,17 @@ export async function runResume(opts: RunResumeOptions): Promise<ResumeRow | nul
   const injections: Record<string, string> = { [CONTROL]: resume.injection };
   for (const arm of opts.arms) injections[arm.name] = arm.apply({ resumeInjection: resume.injection, priorInjections: prior });
   const answers: Record<string, string> = {};
-  const usage = { inputTokens: 0, outputTokens: 0 };
+  const usage: Usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   for (const [name, injection] of Object.entries(injections)) {
     const reply = await opts.reader(READER_SYSTEM, readerPrompt(conversation, injection));
     answers[name] = reply.text;
     usage.inputTokens += reply.inputTokens;
     usage.outputTokens += reply.outputTokens;
+    usage.costUsd += reply.costUsd;
   }
   const { prompt, order } = blindJudgePrompt(resume.id, key, answers);
-  const verdicts = parseVerdicts(await opts.judge(JUDGE_SYSTEM, prompt), order.length);
+  const judged = await opts.judge(JUDGE_SYSTEM, prompt);
+  const verdicts = parseVerdicts(judged.text, order.length);
   const verdictOf = new Map(order.map((arm, i) => [arm, verdicts[i]]));
   return {
     id: resume.id,
@@ -299,6 +311,7 @@ export async function runResume(opts: RunResumeOptions): Promise<ResumeRow | nul
     key,
     arms: Object.keys(injections).map((arm) => ({ arm, answer: answers[arm], verdict: verdictOf.get(arm)! })),
     usage,
+    judgeUsage: { inputTokens: judged.inputTokens, outputTokens: judged.outputTokens, costUsd: judged.costUsd },
   };
 }
 
@@ -319,37 +332,59 @@ export function decideTreatment(pairs: Pair[]): { verdict: "pass" | "inconclusiv
 }
 
 // The judge is asked once per distinct prompt: an unchanged rerun, or a rerun
-// after a kill, reads its verdicts back. The file is shared, so a torn tail is
-// skipped and never truncated.
-function cachedJudge(judge: Complete, path: string): Complete {
+// after a kill, reads its verdicts back at no cost. The file is shared, so a
+// torn tail is skipped and never truncated.
+function cachedJudge(judge: Reader, path: string): Reader {
   const cache = new Map(readSharedNdjson<{ k: string; v: string }>(path).map((r) => [r.k, r.v]));
   return async (system, user) => {
     const k = sha256(`${system}\n${user}`);
     const hit = cache.get(k);
-    if (hit !== undefined) return hit;
-    const v = await judge(system, user);
-    cache.set(k, v);
-    appendDurable(path, { k, v }, true);
-    return v;
+    if (hit !== undefined) return { text: hit, inputTokens: 0, outputTokens: 0, costUsd: 0 };
+    const reply = await judge(system, user);
+    cache.set(k, reply.text);
+    appendDurable(path, { k, v: reply.text }, true);
+    return reply;
   };
 }
 
-function anthropicReader(model: string): Reader {
-  const key = process.env.ANTHROPIC_API_KEY;
-  if (!key) throw new Error("no Anthropic credentials: set ANTHROPIC_API_KEY (and ANTHROPIC_BASE_URL for a proxy); the eval runners' OPENAI_* settings reach only local models");
-  const base = (process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com").replace(/\/$/, "");
+// The `claude -p --output-format json` result: the reply text, the tokens
+// the model read (fresh, cache-written and cache-read) and wrote, and the
+// CLI's own cost at list price.
+export function parseCliResult(stdout: string): ReaderReply {
+  let r: Record<string, any>;
+  try {
+    r = JSON.parse(stdout);
+  } catch {
+    throw new Error(`claude -p did not print JSON: ${stdout.slice(0, 200)}`);
+  }
+  if (r.is_error === true || typeof r.result !== "string") throw new Error(`claude -p failed: ${String(r.result ?? r.subtype ?? "no result").slice(0, 200)}`);
+  const u = r.usage ?? {};
+  return {
+    text: r.result,
+    inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0),
+    outputTokens: u.output_tokens ?? 0,
+    costUsd: r.total_cost_usd ?? 0,
+  };
+}
+
+// The authenticated Claude Code CLI with no tools, settings, plugins, MCP
+// servers or skills, so no hook fires: nothing is injected into the reader and
+// nothing reaches the live store.
+function cliReader(model: string, dir: string): Reader {
   return async (system, user) => {
+    const systemFile = join(dir, `system-${sha256(system).slice(0, 12)}.txt`);
+    writeFileSync(systemFile, system);
+    const args = ["-p", "--model", model, "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", "", "--disable-slash-commands", "--system-prompt-file", systemFile];
     for (let attempt = 1; ; attempt++) {
       try {
-        const res = await fetch(`${base}/v1/messages`, {
-          method: "POST",
-          headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-          body: JSON.stringify({ model, max_tokens: 1500, temperature: 0, system, messages: [{ role: "user", content: user }] }),
-        });
-        if (!res.ok) throw new Error(`Anthropic ${res.status}: ${(await res.text()).slice(0, 200)}`);
-        const body = (await res.json()) as { content: { type: string; text?: string }[]; usage: { input_tokens: number; output_tokens: number } };
-        const text = body.content.filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
-        return { text, inputTokens: body.usage.input_tokens, outputTokens: body.usage.output_tokens };
+        return parseCliResult(await new Promise<string>((done, fail) => {
+          const child = spawn("claude", args, { stdio: ["pipe", "pipe", "pipe"] });
+          let out = "";
+          child.stdout.on("data", (d) => (out += d));
+          child.on("error", fail);
+          child.on("close", (code) => (code === 0 ? done(out) : fail(new Error(`claude -p exited ${code}: ${out.slice(0, 200)}`))));
+          child.stdin.end(user);
+        }));
       } catch (err) {
         if (attempt >= 3) throw err;
         await new Promise((r) => setTimeout(r, 30_000 * attempt));
@@ -380,8 +415,6 @@ async function main(): Promise<void> {
       arms: { type: "string" },
       "tail-tokens": { type: "string", default: "100000" },
       label: { type: "string" },
-      "price-in": { type: "string" },
-      "price-out": { type: "string" },
     },
   });
   const projects = (values.projects ?? "").split(",").map((p) => p.trim()).filter(Boolean);
@@ -389,7 +422,7 @@ async function main(): Promise<void> {
   const tailTokens = Number(values["tail-tokens"]);
   if (projects.length === 0 || !Number.isInteger(limit) || limit < 1 || !Number.isInteger(tailTokens) || tailTokens < 1) {
     console.error(
-      "usage: eval:resume-probe --projects=<dir>,... [--root DIR] [--split dev] [--limit 60 | --pilot] [--reader MODEL] [--judge MODEL] [--arms <module>] [--tail-tokens N] [--label NAME] [--price-in USD/Mtok --price-out USD/Mtok]",
+      "usage: eval:resume-probe --projects=<dir>,... [--root DIR] [--split dev] [--limit 60 | --pilot] [--reader MODEL] [--judge MODEL] [--arms <module>] [--tail-tokens N] [--label NAME]",
     );
     process.exit(2);
   }
@@ -398,8 +431,8 @@ async function main(): Promise<void> {
   const label = values.label ?? (values.pilot ? `pilot-${values.reader}` : "run");
   const outDir = join(REPO_ROOT, "tmp/eval-resume-probe", label);
   mkdirSync(outDir, { recursive: true });
-  const reader = anthropicReader(values.reader as string);
-  const judge = cachedJudge(async (system, user) => (await anthropicReader(values.judge as string)(system, user)).text, join(outDir, "verdicts.ndjson"));
+  const reader = cliReader(values.reader as string, outDir);
+  const judge = cachedJudge(cliReader(values.judge as string, outDir), join(outDir, "verdicts.ndjson"));
 
   const candidates: Candidate[] = [];
   const transcripts = new Map<string, Entry[]>();
@@ -435,10 +468,11 @@ async function main(): Promise<void> {
     rows.push(row);
     console.log(`${rows.length}/${cohort.length} ${c.resume.id}`);
   }
-  const inputTokens = rows.reduce((n, r) => n + r.usage.inputTokens, 0);
-  const outputTokens = rows.reduce((n, r) => n + r.usage.outputTokens, 0);
-  const priceIn = values["price-in"] === undefined ? undefined : Number(values["price-in"]);
-  const priceOut = values["price-out"] === undefined ? undefined : Number(values["price-out"]);
+  const sum = (pick: (r: ResumeRow) => Usage): Usage => ({
+    inputTokens: rows.reduce((n, r) => n + pick(r).inputTokens, 0),
+    outputTokens: rows.reduce((n, r) => n + pick(r).outputTokens, 0),
+    costUsd: rows.reduce((n, r) => n + pick(r).costUsd, 0),
+  });
   const tally = (arm: string) => {
     const v = rows.map((r) => r.arms.find((a) => a.arm === arm)!.verdict);
     return { correct: v.filter((x) => x.correct).length, invented: v.filter((x) => x.invented).length, missed: v.filter((x) => x.missed).length };
@@ -446,14 +480,13 @@ async function main(): Promise<void> {
   const summary = {
     label,
     split,
-    reader: values.reader,
-    judge: values.judge,
+    readerModel: values.reader,
+    judgeModel: values.judge,
     candidates: candidates.length,
     excluded,
     resumes: rows.length,
-    inputTokens,
-    outputTokens,
-    costUsd: priceIn !== undefined && priceOut !== undefined ? (inputTokens * priceIn + outputTokens * priceOut) / 1e6 : null,
+    reader: sum((r) => r.usage),
+    judge: sum((r) => r.judgeUsage),
     wallMsThisRun: Date.now() - started,
     arms: Object.fromEntries(wanted.map((a) => [a, tally(a)])),
     decision: arms.length === 1
