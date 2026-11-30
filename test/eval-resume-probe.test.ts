@@ -1,3 +1,6 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   armOrder,
@@ -9,6 +12,8 @@ import {
   parseEntries,
   postResumeKey,
   priorInjections,
+  readEntries,
+  resumeCandidates,
   runResume,
   tailCap,
   type Arm,
@@ -35,6 +40,40 @@ describe("parseEntries", () => {
   it("drops a torn last line and blank lines, and throws on a corrupt middle line", () => {
     expect(parseEntries('{"type":"user"}\n\n{"type":"as')).toEqual([{ type: "user" }]);
     expect(() => parseEntries('{"type":"user"}\nnot json\n{"type":"user"}\n')).toThrow(/line 2/);
+  });
+});
+
+describe("readEntries", () => {
+  const write = (text: string) => {
+    const file = join(mkdtempSync(join(tmpdir(), "resume-probe-")), "t.jsonl");
+    writeFileSync(file, text);
+    return file;
+  };
+
+  it("streams a file like parseEntries: drops a torn last line, throws on a corrupt middle line", async () => {
+    expect(await readEntries(write('{"type":"user"}\n\n{"type":"as'))).toEqual([{ type: "user" }]);
+    await expect(readEntries(write('{"type":"user"}\nnot json\n{"type":"user"}\n'))).rejects.toThrow(/line 2/);
+  });
+
+  it("reads a transcript past the old 20 MB cap", async () => {
+    const line = JSON.stringify({ type: "user", message: { role: "user", content: "x".repeat(1_000_000) } });
+    const entries = await readEntries(write(Array(21).fill(line).join("\n")));
+    expect(entries).toHaveLength(21);
+  });
+});
+
+describe("resumeCandidates", () => {
+  it("makes each resume of one transcript its own item, and flags the one with nothing after it", () => {
+    const entries = [
+      user("start"), say("ok"),
+      hook("SessionStart:resume", "first"), hook("SessionStart:startup", "sibling"), user("carry on with the parser"), say("done"),
+      compact,
+      hook("SessionStart:resume", "second"), user("now fix the tests please"), call("Bash", { command: "npm test" }),
+      hook("SessionStart:resume", "third"),
+    ];
+    const found = resumeCandidates(entries, "s1");
+    expect(found.map((c) => c.resume.id)).toEqual(["s1:2", "s1:7", "s1:10"]);
+    expect(found.map((c) => c.usable)).toEqual([true, true, false]);
   });
 });
 

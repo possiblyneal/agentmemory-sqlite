@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { CHARS_PER_TOKEN } from "../../src/utils/tokens.js";
@@ -88,6 +89,36 @@ export function parseEntries(text: string): Entry[] {
     }
   });
   return entries;
+}
+
+// Streams a transcript of any size line by line. A torn last line is dropped,
+// as in parseEntries; a corrupt line anywhere else fails.
+export async function readEntries(file: string): Promise<Entry[]> {
+  const entries: Entry[] = [];
+  let bad: { n: number; msg: string } | undefined;
+  let n = 0;
+  for await (const line of createInterface({ input: createReadStream(file, "utf8"), crlfDelay: Infinity })) {
+    n++;
+    if (!line.trim()) continue;
+    if (bad) throw new Error(`${file}: line ${bad.n} is not JSON: ${bad.msg}`);
+    try {
+      entries.push(JSON.parse(line));
+    } catch (err) {
+      bad = { n, msg: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  return entries;
+}
+
+export interface ResumeCandidate {
+  resume: Resume;
+  usable: boolean;
+}
+
+// Every resume in one transcript is its own item; one with nothing after it
+// has no key and is not usable.
+export function resumeCandidates(entries: Entry[], sessionId: string): ResumeCandidate[] {
+  return findResumes(entries, sessionId).map((resume) => ({ resume, usable: postResumeKey(entries, resume.index) !== null }));
 }
 
 const hookOf = (e: Entry): { name: string; event: string; content: string } | undefined => {
@@ -394,10 +425,10 @@ function cliReader(model: string, dir: string): Reader {
 }
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const MAX_TRANSCRIPT_BYTES = 20_000_000;
 
 interface Candidate {
   resume: Resume;
+  usable: boolean;
   file: string;
   project: string;
 }
@@ -406,6 +437,8 @@ async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
       projects: { type: "string" },
+      mention: { type: "string" },
+      newest: { type: "string" },
       root: { type: "string", default: join(homedir(), ".claude/projects") },
       split: { type: "string" },
       limit: { type: "string", default: "60" },
@@ -420,9 +453,10 @@ async function main(): Promise<void> {
   const projects = (values.projects ?? "").split(",").map((p) => p.trim()).filter(Boolean);
   const limit = values.pilot ? 5 : Number(values.limit);
   const tailTokens = Number(values["tail-tokens"]);
-  if (projects.length === 0 || !Number.isInteger(limit) || limit < 1 || !Number.isInteger(tailTokens) || tailTokens < 1) {
+  const newest = values.newest === undefined ? Infinity : Number(values.newest);
+  if ((projects.length === 0 && !values.mention) || !(newest >= 1) || !Number.isInteger(limit) || limit < 1 || !Number.isInteger(tailTokens) || tailTokens < 1) {
     console.error(
-      "usage: eval:resume-probe --projects=<dir>,... [--root DIR] [--split dev] [--limit 60 | --pilot] [--reader MODEL] [--judge MODEL] [--arms <module>] [--tail-tokens N] [--label NAME]",
+      "usage: eval:resume-probe (--projects=<dir>,... | --mention TEXT [--newest N]) [--root DIR] [--split dev] [--limit 60 | --pilot] [--reader MODEL] [--judge MODEL] [--arms <module>] [--tail-tokens N] [--label NAME]",
     );
     process.exit(2);
   }
@@ -435,24 +469,35 @@ async function main(): Promise<void> {
   const judge = cachedJudge(cliReader(values.judge as string, outDir), join(outDir, "verdicts.ndjson"));
 
   const candidates: Candidate[] = [];
-  const transcripts = new Map<string, Entry[]>();
-  for (const dir of projects) {
-    const path = join(values.root as string, dir);
+  const root = values.root as string;
+  const files: { dir: string; name: string; mtime: number }[] = [];
+  for (const dir of projects.length ? projects : readdirSync(root)) {
+    const path = join(root, dir);
     if (!existsSync(path)) throw new Error(`no such project directory: ${path}`);
-    for (const name of readdirSync(path).filter(isMainTranscriptName)) {
-      const file = join(path, name);
-      if (statSync(file).size > MAX_TRANSCRIPT_BYTES) continue;
-      const entries = parseEntries(readFileSync(file, "utf8"));
-      const found = findResumes(entries, basename(name, ".jsonl"));
-      if (found.length) transcripts.set(file, entries);
-      for (const resume of found) candidates.push({ resume, file, project: dir });
+    for (const name of readdirSync(path).filter(isMainTranscriptName)) files.push({ dir, name, mtime: statSync(join(path, name)).mtimeMs });
+  }
+  files.sort((x, y) => y.mtime - x.mtime);
+  let scanned = 0;
+  for (const { dir, name } of files) {
+    if (scanned >= newest) break;
+    const file = join(root, dir, name);
+    let mentioned = !values.mention;
+    let resumed = false;
+    for await (const line of createInterface({ input: createReadStream(file, "utf8"), crlfDelay: Infinity })) {
+      if (!mentioned && line.includes(values.mention as string)) mentioned = true;
+      if (!resumed && line.includes("SessionStart:resume")) resumed = true;
+      if (mentioned && resumed) break;
     }
+    if (!mentioned) continue;
+    scanned++;
+    if (!resumed) continue;
+    for (const c of resumeCandidates(await readEntries(file), basename(name, ".jsonl"))) candidates.push({ ...c, file, project: dir });
   }
   const inSplit = selectSplit("resume-probe", candidates, split, (c) => c.resume.id, (c) => c.project);
-  const keyed = inSplit.filter((c) => postResumeKey(transcripts.get(c.file)!, c.resume.index) !== null);
+  const keyed = inSplit.filter((c) => c.usable);
   const excluded = inSplit.length - keyed.length;
   const cohort = [...keyed].sort((a, b) => sha256(a.resume.id).localeCompare(sha256(b.resume.id))).slice(0, limit);
-  console.log(`${candidates.length} resumes, ${inSplit.length} in split ${split}, ${excluded} excluded with nothing after them, ${cohort.length} in cohort`);
+  console.log(`${scanned} transcripts, ${candidates.length} resumes found, ${inSplit.length} in split ${split}, ${excluded} excluded with nothing after them, ${cohort.length} in cohort`);
 
   const rowsPath = join(outDir, "rows.ndjson");
   const rows = repairNdjson<ResumeRow>(rowsPath);
@@ -460,9 +505,11 @@ async function main(): Promise<void> {
   const done = new Set(rows.map((r) => r.id));
   if (rows.some((r) => r.arms.map((a) => a.arm).join() !== wanted.join())) throw new Error(`${rowsPath} holds rows for other arms; use another --label`);
   const started = Date.now();
+  let loaded: { file: string; entries: Entry[] } | undefined;
   for (const c of cohort) {
     if (done.has(c.resume.id)) continue;
-    const row = await runResume({ resume: c.resume, entries: transcripts.get(c.file)!, arms, reader, judge, tailTokens });
+    if (loaded?.file !== c.file) loaded = { file: c.file, entries: await readEntries(c.file) };
+    const row = await runResume({ resume: c.resume, entries: loaded.entries, arms, reader, judge, tailTokens });
     if (!row) continue;
     appendDurable(rowsPath, row);
     rows.push(row);
@@ -482,7 +529,9 @@ async function main(): Promise<void> {
     split,
     readerModel: values.reader,
     judgeModel: values.judge,
+    scanned,
     candidates: candidates.length,
+    inSplit: inSplit.length,
     excluded,
     resumes: rows.length,
     reader: sum((r) => r.usage),
