@@ -153,6 +153,13 @@ describe("mem::prompt-context", () => {
     expect(result.context.match(/<\/agentmemory-relevant-context>/g)).toHaveLength(1);
   });
 
+  it("renders quotes in recalled text literally while still escaping markup", async () => {
+    hits = [{ id: "obs_a", score: 16, narrative: `{"cmd":"it's <b>","k":"a & b"}` }];
+    const result = await run("what did we change in the auth module");
+    expect(result.context).toContain(`{"cmd":"it's &lt;b&gt;","k":"a &amp; b"}`);
+    expect(result.context).not.toMatch(/&quot;|&apos;/);
+  });
+
   it("never injects this Session's own Observations, the prompt included", async () => {
     hits = [
       { id: "obs_now", score: 30, sessionId: "ses_1", narrative: "staging auth fails when SHIPCTL_TOKEN is unset" },
