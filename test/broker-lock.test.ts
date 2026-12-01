@@ -8,15 +8,15 @@ const SCRIPT = resolve("scripts/broker-lock.sh");
 
 const STUB = `#!/usr/bin/env bash
 name=$(basename "$0")
-line="$name $*"
+line="\${STUB_REMOTE:+remote }$name $*"
 echo "$line" >> "$STUB_LOG"
 if [[ -n "\${STUB_FAIL:-}" && $line =~ $STUB_FAIL ]]; then exit 1; fi
 case "$name" in
   sudo) exec "$@" ;;
-  ssh) shift; exec bash -c "$*" ;;
+  ssh) shift; STUB_REMOTE=1 exec bash -c "$*" ;;
   ip) echo "$4 via 10.0.0.1 dev eth0 src 10.0.0.50 uid 1000" ;;
   nft)
-    if [[ $1 == -f ]]; then cat > /dev/null; fi
+    if [[ $1 == -f ]]; then cat >> "$STUB_LOG.nft"; fi
     if [[ $1 == list ]]; then [[ -n "\${STUB_TABLE:-}" ]] || exit 1; echo "  reject"; fi ;;
 esac
 exit 0
@@ -38,7 +38,8 @@ function run(args: string[], env: Record<string, string> = {}) {
     },
   });
   const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [];
-  return { status: result.status, stderr: result.stderr, calls };
+  const rulesets = existsSync(`${log}.nft`) ? readFileSync(`${log}.nft`, "utf8") : "";
+  return { status: result.status, stderr: result.stderr, calls, rulesets };
 }
 
 const dropIn = () => join(runtimeDir, "systemd/user/agentmemory.service.d/eval-lock.conf");
@@ -70,17 +71,20 @@ describe("broker-lock.sh on", () => {
   it("arms a collected expiry on both hosts after clearing a failed one", () => {
     const { status, calls } = run(["on", "3"]);
     expect(status).toBe(0);
-    const arms = calls.filter((c) => c.startsWith("systemd-run"));
-    expect(arms).toHaveLength(2);
-    for (const arm of arms) expect(arm).toContain("--collect --unit=eval-lock-expiry --on-active=3h");
-    const firstReset = calls.findIndex((c) => c.startsWith("systemctl reset-failed eval-lock-expiry.service"));
-    expect(firstReset).toBeGreaterThanOrEqual(0);
-    expect(firstReset).toBeLessThan(calls.findIndex((c) => c.startsWith("systemd-run")));
+    for (const host of ["remote ", ""]) {
+      const arm = calls.findIndex((c) => c.startsWith(`${host}systemd-run`));
+      expect(calls[arm]).toContain("--collect --unit=eval-lock-expiry --on-active=3h");
+      const reset = calls.findIndex((c) => c.startsWith(`${host}systemctl reset-failed eval-lock-expiry.service`));
+      expect(reset).toBeGreaterThanOrEqual(0);
+      expect(reset).toBeLessThan(arm);
+    }
   });
 
-  it("re-applies the local rule when the live daemon restarts", () => {
+  it("re-applies the local rule when the live daemon restarts, from a copy that outlives the checkout", () => {
     run(["on", "3"]);
-    expect(readFileSync(dropIn(), "utf8")).toBe(`[Service]\nExecStartPost=-${SCRIPT} relock-local\n`);
+    const copy = join(runtimeDir, "eval-lock/broker-lock.sh");
+    expect(readFileSync(dropIn(), "utf8")).toBe(`[Service]\nExecStartPost=-${copy} relock-local\n`);
+    expect(readFileSync(copy, "utf8")).toBe(readFileSync(SCRIPT, "utf8"));
   });
 
   it("unlocks both hosts when arming the expiry fails", () => {
@@ -88,17 +92,18 @@ describe("broker-lock.sh on", () => {
     expect(status).toBe(1);
     const failed = calls.findIndex((c) => c.startsWith("systemd-run"));
     const after = calls.slice(failed + 1);
+    expect(after).toContain("remote nft delete table inet eval_lock");
     expect(after).toContain("nft delete table inet eval_lock");
-    expect(after.some((c) => c.startsWith("ssh ") && c.includes("nft delete table inet eval_lock"))).toBe(true);
     expect(existsSync(dropIn())).toBe(false);
   });
 });
 
 describe("broker-lock.sh relock-local", () => {
-  it("reloads the local rule while the lock is on", () => {
-    const { status, calls } = run(["relock-local"], { STUB_TABLE: "1" });
+  it("replaces the local rule in one transaction that cannot recreate a deleted table", () => {
+    const { status, calls, rulesets } = run(["relock-local"], { STUB_TABLE: "1" });
     expect(status).toBe(0);
     expect(calls).toContain("nft -f -");
+    expect(rulesets).toMatch(/^flush chain inet eval_lock output\nadd rule inet eval_lock output ip daddr 10\.0\.0\.13 .* reject with tcp reset\n$/);
   });
 
   it("does nothing once the lock is lifted or expired", () => {
@@ -114,5 +119,22 @@ describe("broker-lock.sh off", () => {
     expect(existsSync(dropIn())).toBe(true);
     run(["off"]);
     expect(existsSync(dropIn())).toBe(false);
+    expect(existsSync(join(runtimeDir, "eval-lock/broker-lock.sh"))).toBe(false);
+  });
+
+  it("removes the restart hook before deleting either table", () => {
+    run(["on", "3"]);
+    rmSync(log);
+    const { calls } = run(["off"]);
+    const reload = calls.findIndex((c) => c === "systemctl --user daemon-reload");
+    expect(reload).toBeGreaterThanOrEqual(0);
+    expect(reload).toBeLessThan(calls.findIndex((c) => c.includes("nft delete table")));
+  });
+
+  it("deletes both tables even if removing the restart hook fails", () => {
+    mkdirSync(dropIn(), { recursive: true });
+    const { calls } = run(["off"]);
+    expect(calls).toContain("remote nft delete table inet eval_lock");
+    expect(calls).toContain("nft delete table inet eval_lock");
   });
 });
