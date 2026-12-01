@@ -4,13 +4,18 @@
 # Reserves the AI machine's inference ports (broker, reranker, embedding) for
 # eval runs on this host while an experiment measures them. On the AI machine,
 # every source but this host is rejected; on this host, the live daemon
-# (agentmemory.service) is rejected, so only eval sandboxes reach the AI machine.
-# Both sides expire after HOURS (default 12) in case the lock is never lifted.
+# (agentmemory.service) is rejected. Both sides expire after HOURS (default 12)
+# in case the lock is never lifted. `on` takes no lock unless both sides and
+# their expiry are in place.
 set -euo pipefail
 
 PORTS="4010, 9202, 9203"
 TABLE="eval_lock"
-LIVE_CGROUP="user.slice/user-1000.slice/user@1000.service/app.slice/agentmemory.service"
+EXPIRY_UNIT="eval-lock-expiry"
+LIVE_UNIT="agentmemory.service"
+LIVE_CGROUP="user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/$LIVE_UNIT"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+RELOCK_DROPIN="$XDG_RUNTIME_DIR/systemd/user/$LIVE_UNIT.d/eval-lock.conf"
 
 ai_host=$(grep -E '^OPENAI_BASE_URL=' "$HOME/.agentmemory/.env" | sed -E 's#^[^/]*//([^:/]+).*#\1#')
 eval_host=$(ip -4 route get "$ai_host" | grep -oP 'src \K[0-9.]+')
@@ -45,36 +50,56 @@ table inet $TABLE {
 EOF
 }
 
+relock_on_restart() {
+  mkdir -p "$(dirname "$RELOCK_DROPIN")" &&
+    printf '[Service]\nExecStartPost=-%s relock-local\n' "$(realpath "$0")" >"$RELOCK_DROPIN" &&
+    systemctl --user daemon-reload
+}
+
+drop_relock() {
+  rm -f "$RELOCK_DROPIN"
+  systemctl --user daemon-reload 2>/dev/null || true
+}
+
 arm_expiry() {
   local hours=$1
-  ssh "$ai_host" "sudo systemctl stop eval-lock-expiry.timer 2>/dev/null; sudo systemd-run --quiet --unit=eval-lock-expiry --on-active=${hours}h nft delete table inet $TABLE"
-  sudo systemctl stop eval-lock-expiry.timer 2>/dev/null || true
-  sudo systemd-run --quiet --unit=eval-lock-expiry --on-active="${hours}h" nft delete table inet "$TABLE"
+  local clear="systemctl stop $EXPIRY_UNIT.timer 2>/dev/null; systemctl reset-failed $EXPIRY_UNIT.service $EXPIRY_UNIT.timer 2>/dev/null; true"
+  local arm=(systemd-run --quiet --collect "--unit=$EXPIRY_UNIT" "--on-active=${hours}h" nft delete table inet "$TABLE")
+  ssh "$ai_host" "sudo bash -c '$clear' && sudo ${arm[*]}" &&
+    sudo bash -c "$clear" &&
+    sudo "${arm[@]}"
 }
 
 unlock() {
-  ssh "$ai_host" "sudo nft delete table inet $TABLE 2>/dev/null; sudo systemctl stop eval-lock-expiry.timer 2>/dev/null" || true
+  ssh "$ai_host" "sudo nft delete table inet $TABLE 2>/dev/null; sudo systemctl stop $EXPIRY_UNIT.timer 2>/dev/null" || true
   sudo nft delete table inet "$TABLE" 2>/dev/null || true
-  sudo systemctl stop eval-lock-expiry.timer 2>/dev/null || true
+  sudo systemctl stop "$EXPIRY_UNIT.timer" 2>/dev/null || true
+  drop_relock
 }
 
 status() {
   echo "AI machine $ai_host:"
-  ssh "$ai_host" "sudo nft list table inet $TABLE 2>/dev/null | grep -E 'reject' || echo '  unlocked'; systemctl list-timers eval-lock-expiry.timer --no-legend 2>/dev/null"
+  ssh "$ai_host" "sudo nft list table inet $TABLE 2>/dev/null | grep -E 'reject' || echo '  unlocked'; systemctl list-timers $EXPIRY_UNIT.timer --no-legend 2>/dev/null"
   echo "This host $eval_host:"
   sudo nft list table inet "$TABLE" 2>/dev/null | grep -E 'reject' || echo '  unlocked'
 }
 
 case "${1:-}" in
   on)
-    lock_remote
-    if ! lock_local; then
+    hours="${2:-12}"
+    if ! [[ $hours =~ ^[1-9][0-9]*$ ]]; then
+      echo "HOURS must be a whole number of hours, got '$hours'" >&2
+      exit 2
+    fi
+    if ! { lock_remote && lock_local && relock_on_restart && arm_expiry "$hours"; }; then
       unlock
-      echo "local rule failed (is agentmemory.service running?); lock not taken" >&2
+      echo "lock not taken: a step failed (is $LIVE_UNIT running?); both sides unlocked" >&2
       exit 1
     fi
-    arm_expiry "${2:-12}"
     status
+    ;;
+  relock-local)
+    if sudo nft list table inet "$TABLE" >/dev/null 2>&1; then lock_local; fi
     ;;
   off) unlock; status ;;
   status) status ;;
