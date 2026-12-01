@@ -108,7 +108,7 @@ case "${1:-}" in
     fi
     if ! { lock_remote && lock_local && relock_on_restart && arm_expiry "$hours"; }; then
       unlock
-      echo "lock not taken: a step failed (is $LIVE_UNIT running?); both sides unlocked" >&2
+      echo "lock setup failed (is $LIVE_UNIT running?); attempted cleanup on both hosts" >&2
       exit 1
     fi
     status
