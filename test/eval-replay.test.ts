@@ -700,6 +700,10 @@ describe("hookSteps", () => {
     expect(calls).toEqual(["drain@2", "summarize@2", "drain@3", "summarize@3", "drain@5", "summarize@5"]);
   });
 
+  it("treats a Stop before the Session's first Observation as nothing new", () => {
+    expect(summarizeOutcome({ success: false, error: "session_not_found" })).toBe("nothing-new");
+  });
+
   it("counts a failed summarize apart from one with nothing new", async () => {
     const outcomes = [{ success: true }, { success: false, error: "no_observations" }, { success: false, error: "llm timeout" }];
     let i = 0;

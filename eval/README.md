@@ -372,6 +372,17 @@ Measures whether commit, PR and issue text adds Recall value. `npm run eval:exte
 
 Tested in `test/eval-resume-probe.test.ts` and `test/eval-resume-restated.test.ts`.
 
+### Corrections as rules (#600)
+
+`npm run eval:correction-key -- --projects=<dir>,... [--root DIR] [--cap N] [--min-turns N]` (`runner/correction-key-run.ts`) builds a frozen key of Operator corrections from typed turns only (`runner/correction-key.ts`: the decision-key prompts with the Agent's preceding reply as context, then a pairwise check for a later same-project correction that supersedes an earlier one) into `tmp/eval-corrections/correction-key.json`; it is private.
+
+- `eval:replay --key <file>` scores against that key instead of the default decision key.
+- `eval:replay --from-checkpoints <dir> --rules-arm none|corrections` writes, before each Session, a `type: "rule"` Memory for every `isCorrection` typed turn from earlier Sessions of the same project (`corrections`); each score then carries `rules: { written, pinned, blockChars }`.
+- `npx tsx eval/runner/correction-report.ts --projects=<dir>,... --key FILE --treatment <probe dir>` audits the pinned rules: how many the key supports, how many are unsupported or stale, detected rules per Operator-week and the largest Rules-block share of the budget (`ruleAudit`).
+- Compare arms with `npm run eval:compare`. Scorecard: `docs/benchmarks/2026-11-30-corrections-as-rules.md`.
+
+Tested in `test/eval-correction-key.test.ts`.
+
 ### Exact-decision control (#596)
 
 `npx tsx eval/runner/exact-decision-control.ts --from <save checkpoints> --baseline <probe scores.ndjson> --out <dir> --mode front|append --projects a,b --root DIR` copies a save pass's checkpoints and writes each missed key decision (`not-in-summary` or `beyond-render-cap` in a `--attribute` probe) into its origin Session's Summary, only when the source input appears in that Session's Observations. `front` is the upper bound, `append` puts it after the Summary's own decisions. Probe the copy with the baseline's flags and `eval:compare` it against the baseline; nothing else changes. Scorecard: `docs/benchmarks/2026-11-30-exact-decision-control.md`.
