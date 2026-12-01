@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -6,6 +6,7 @@ import { fsyncPath, writeJsonAtomic } from "./durable.js";
 import { daemonCall } from "./daemon-http.js";
 import { latency, prng, summarizeRuns, type Call, type RunResult } from "./burst-core.js";
 import { startSandbox } from "./sandbox.js";
+import { CWD, PROJECT, corpus, observeBody, promptFrom } from "./burst-workload.js";
 import { INJECT_TIMEOUT_MS } from "../../src/hooks/_missed-injection.js";
 
 // N Sessions opening together over a seeded store, as a Session burst reaches
@@ -13,8 +14,6 @@ import { INJECT_TIMEOUT_MS } from "../../src/hooks/_missed-injection.js";
 // later, then works at a tool call every --think ms. Latencies are the hooks':
 // a call still unanswered at INJECT_TIMEOUT_MS counts as late and is dropped
 // by the client, and the daemon is left to finish it, as for a real hook.
-const PROJECT = "burst-bench";
-const CWD = "/work/burst-bench";
 const SEED_SESSIONS = 12;
 
 const { values } = parseArgs({
@@ -45,38 +44,6 @@ const SEED_FILE = join(OUT, `seed-${OBSERVATIONS}.sqlite`);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const load1 = () => Number(readFileSync("/proc/loadavg", "utf8").split(" ")[0]);
-
-// Chunks of this repository's own text, 1.5 to 6.5 KB, the size of a Read result.
-function corpus(): string[] {
-  const chunks: string[] = [];
-  const rand = prng(7);
-  for (const dir of ["src/functions", "src/state", "docs", "eval/runner"]) {
-    for (const f of readdirSync(dir, { recursive: true }) as string[]) {
-      if (!/\.(ts|md)$/.test(f)) continue;
-      const text = readFileSync(join(dir, f), "utf8");
-      for (let at = 0; at < text.length; at += 2000 + Math.floor(rand() * 4000)) {
-        chunks.push(text.slice(at, at + 1500 + Math.floor(rand() * 5000)));
-      }
-    }
-  }
-  return chunks;
-}
-
-function observeBody(sessionId: string, chunk: string, n: number) {
-  return {
-    hookType: "post_tool_use",
-    sessionId,
-    project: PROJECT,
-    cwd: CWD,
-    timestamp: new Date().toISOString(),
-    data: { tool_name: "Read", tool_input: { file_path: `/work/burst-bench/f${n}.ts` }, tool_output: chunk },
-  };
-}
-
-function promptFrom(chunk: string, rand: () => number): string {
-  const words = chunk.match(/[A-Za-z]{5,}/g) ?? ["context"];
-  return Array.from({ length: 7 }, () => words[Math.floor(rand() * words.length)]).join(" ");
-}
 
 async function buildSeed(chunks: string[]): Promise<void> {
   mkdirSync(OUT, { recursive: true });
