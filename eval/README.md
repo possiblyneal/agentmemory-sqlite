@@ -362,6 +362,17 @@ Measures whether commit, PR and issue text adds Recall value. `npm run eval:exte
 
 Tested in `test/eval-resume-probe.test.ts` and `test/eval-resume-restated.test.ts`.
 
+### Corrections as rules (#600)
+
+`npm run eval:correction-key -- --projects=<dir>,... [--root DIR] [--cap N] [--min-turns N]` (`runner/correction-key-run.ts`) builds a frozen key of Operator corrections from typed turns only (`runner/correction-key.ts`: the decision-key prompts with the Agent's preceding reply as context, then a pairwise check for a later same-project correction that supersedes an earlier one) into `tmp/eval-corrections/correction-key.json`; it is private.
+
+- `eval:replay --key <file>` scores against that key instead of the default decision key.
+- `eval:replay --from-checkpoints <dir> --rules-arm none|corrections` writes, before each Session, a `type: "rule"` Memory for every `isCorrection` typed turn from earlier Sessions of the same project (`corrections`); each score then carries `rules: { written, pinned, blockChars }`.
+- `npx tsx eval/runner/correction-report.ts --projects=<dir>,... --key FILE --treatment <probe dir>` audits the pinned rules: how many the key supports, how many are unsupported or stale, detected rules per Operator-week and the largest Rules-block share of the budget (`ruleAudit`).
+- Compare arms with `npm run eval:compare`. Scorecard: `docs/benchmarks/2026-11-30-corrections-as-rules.md`.
+
+Tested in `test/eval-correction-key.test.ts`.
+
 ## Kill safety
 
 Every runner survives being killed at any instant, a power cut included, and a rerun starts from what it left. State lives under the repo's `tmp/` or `eval/reports/`, never `/tmp`. The shared helpers are in `runner/durable.ts`: whole-file state (`manifest.json`, `run.json`, `summary.json`, the decision key, `meta.json`) is written to a `.partial` file, fsynced, renamed into place, and the directory fsynced; an ndjson row (`scores.ndjson`, the verdict cache, fold-drift's checkpoint file) is appended and fsynced when its unit finishes; an ndjson reader drops a torn last line (a torn line anywhere else is an error) and `--resume` cuts it off before appending. A unit cut off midway reruns from its start. Tested in `test/eval-durable.test.ts`.

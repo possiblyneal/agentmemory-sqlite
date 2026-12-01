@@ -14,6 +14,8 @@ export interface Decision {
   project: string;
   source: "typed" | "ask";
   text: string;
+  // The Operator turn the decision came from; set for typed inputs.
+  turn?: number;
 }
 
 // A typed prompt and the earlier-Session decisions that bear on it.
@@ -55,6 +57,13 @@ For each prompt, list the ids of earlier decisions that bear on it: a decision t
 Be strict: shared topic alone is not enough. A prompt with no such decision gets an empty list.
 Reply with JSON only: {"prompts":[{"prompt":<number>,"decisions":["<id>", ...]}]}.`;
 
+export interface KeyPrompts {
+  extract: string;
+  label: string;
+}
+
+export const DECISION_PROMPTS: KeyPrompts = { extract: EXTRACT_SYSTEM, label: LABEL_SYSTEM };
+
 function parseJsonObject(reply: string): Record<string, unknown> {
   const start = reply.indexOf("{");
   const end = reply.lastIndexOf("}");
@@ -90,12 +99,12 @@ function chunks<T>(items: T[], size: number): T[][] {
   return Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
 }
 
-async function extractDecisions(entry: KeyedSession, complete: Complete): Promise<Decision[]> {
+async function extractDecisions(entry: KeyedSession, complete: Complete, system: string): Promise<Decision[]> {
   const { session, inputs } = entry;
   const found: Decision[] = [];
   for (const [c, slice] of chunks(inputs, EXTRACT_CHUNK).entries()) {
     const offset = c * EXTRACT_CHUNK;
-    const reply = await askJson(complete, EXTRACT_SYSTEM, slice.map((input, i) => renderInput(i + 1, input)).join("\n\n"));
+    const reply = await askJson(complete, system, slice.map((input, i) => renderInput(i + 1, input)).join("\n\n"));
     const list = Array.isArray(reply.decisions) ? reply.decisions : [];
     for (const d of list as Array<Record<string, unknown>>) {
       const n = Number(d?.input);
@@ -107,6 +116,7 @@ async function extractDecisions(entry: KeyedSession, complete: Complete): Promis
         project: session.project,
         source: input.kind,
         text: d.decision.trim(),
+        ...(input.kind === "typed" && { turn: input.turn }),
       });
     }
   }
@@ -117,6 +127,7 @@ async function labelPrompts(
   session: ReplaySession,
   candidates: Decision[],
   complete: Complete,
+  system: string,
 ): Promise<Expected[]> {
   const prompts = session.userTurns.filter((t) => t.turn <= LABEL_TURNS && !isTersePrompt(t.text));
   if (candidates.length === 0 || prompts.length === 0) return [];
@@ -125,7 +136,7 @@ async function labelPrompts(
   const out: Expected[] = [];
   for (const slice of chunks(prompts, LABEL_CHUNK)) {
     const user = `Earlier decisions:\n${list}\n\nNew prompts:\n${slice.map((t) => `[${t.turn}] ${t.text.slice(0, 1500)}`).join("\n\n")}`;
-    const reply = await askJson(complete, LABEL_SYSTEM, user);
+    const reply = await askJson(complete, system, user);
     for (const p of (Array.isArray(reply.prompts) ? reply.prompts : []) as Array<Record<string, unknown>>) {
       const turn = Number(p?.prompt);
       const ids = Array.isArray(p?.decisions) ? [...new Set((p.decisions as unknown[]).filter((id): id is string => typeof id === "string" && known.has(id)))] : [];
@@ -168,6 +179,7 @@ export async function buildDecisionKey(
   complete: Complete,
   now = new Date(),
   progressPath?: string,
+  prompts: KeyPrompts = DECISION_PROMPTS,
 ): Promise<DecisionKey> {
   const rows = progressPath ? openProgress(progressPath, entries) : [];
   const extractedBefore = new Map<string, Decision[]>();
@@ -183,7 +195,7 @@ export async function buildDecisionKey(
     const id = entry.session.id;
     const before = extractedBefore.get(id);
     if (before) return before;
-    const decisions = await extractDecisions(entry, complete);
+    const decisions = await extractDecisions(entry, complete, prompts.extract);
     remember({ phase: "extract", sessionId: id, decisions });
     return decisions;
   });
@@ -196,7 +208,7 @@ export async function buildDecisionKey(
     const earlier = entries
       .filter((e) => e.session.project === session.project && e.session.startedAt < session.startedAt)
       .flatMap((e) => bySession.get(e.session.id) ?? []);
-    const expected = await labelPrompts(session, earlier.slice(-MAX_CANDIDATES), complete);
+    const expected = await labelPrompts(session, earlier.slice(-MAX_CANDIDATES), complete, prompts.label);
     remember({ phase: "label", sessionId: session.id, expected });
     return expected;
   });
