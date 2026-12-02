@@ -16,10 +16,13 @@ async function run(backlog: number, priority: boolean) {
   const sdk = mockSdk({ looseTrigger: true });
   const kv = {
     ...store,
-    list: async <T>(scope: string): Promise<T[]> => {
-      const rows = await store.list<T>(scope);
-      if (!priority || scope !== KV.compressPending) return rows;
-      return rows.sort((a, b) => Number((b as Job).observationId === blocker.observationId) - Number((a as Job).observationId === blocker.observationId));
+    // Keep the historical experiment's insertion-order control after production switched to key paging.
+    listPage: async <T>(scope: string, after: string | undefined, limit: number) => {
+      if (scope !== KV.compressPending) return store.listPage<T>(scope, after, limit);
+      const rows = [...(store.store.get(scope)?.entries() ?? [])];
+      if (priority) rows.sort((a, b) => Number((b[1] as Job).observationId === blocker.observationId) - Number((a[1] as Job).observationId === blocker.observationId));
+      const start = after === undefined ? 0 : rows.findIndex(([key]) => key === after) + 1;
+      return rows.slice(start, start + limit).map(([key, value]) => ({ key, value: value as T }));
     },
   };
   const background = new Map<string, number>();

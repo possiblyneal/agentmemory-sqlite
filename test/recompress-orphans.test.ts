@@ -23,6 +23,12 @@ function mockKV() {
     },
     list: async <T>(s: string): Promise<T[]> =>
       Array.from(store.get(s)?.values() ?? []) as T[],
+    listPage: async <T>(s: string, after: string | undefined, limit: number) =>
+      Array.from(store.get(s)?.entries() ?? [])
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .filter(([key]) => after === undefined || key > after)
+        .slice(0, limit)
+        .map(([key, value]) => ({ key, value: value as T })),
   };
 }
 
@@ -155,6 +161,24 @@ describe("mem::recompress-orphans", () => {
     expect(compressed).toHaveLength(10);
     expect(res).toMatchObject({ recompressed: 0, stillFailing: 10 });
   });
+
+  it("stops after ten consecutive failures even after an earlier success", async () => {
+    let calls = 0;
+    const { kv, compressed, run } = setup(async () => ({ success: ++calls === 1 }));
+    for (let i = 0; i < 15; i++) await park(kv, `p${i}`);
+    const res = await run({ limit: 15 });
+    expect(compressed).toHaveLength(11);
+    expect(res).toMatchObject({ recompressed: 1, stillFailing: 10 });
+  });
+
+  it("resets the failure streak after a success", async () => {
+    let calls = 0;
+    const { kv, compressed, run } = setup(async () => ({ success: ++calls === 10 }));
+    for (let i = 0; i < 20; i++) await park(kv, `p${i}`);
+    const res = await run({ limit: 20 });
+    expect(compressed).toHaveLength(20);
+    expect(res).toMatchObject({ recompressed: 1, stillFailing: 19 });
+  });
 });
 
 describe("createRecompressSweep", () => {
@@ -179,5 +203,18 @@ describe("createRecompressSweep", () => {
     expect(logger.error).toHaveBeenCalled();
     await sweep();
     expect(trigger).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives scheduled recovery a larger bounded budget", async () => {
+    let kv!: ReturnType<typeof mockKV>;
+    const ctx = setup(async ({ observationId }) => {
+      await kv.delete(KV.compressPending, observationId);
+      return { success: true };
+    });
+    kv = ctx.kv;
+    for (let i = 0; i < 260; i++) await park(kv, `p${i}`);
+    await createRecompressSweep(ctx.sdk as never)();
+    expect(ctx.compressed).toHaveLength(260);
+    expect(await kv.list(KV.compressPending)).toHaveLength(0);
   });
 });
