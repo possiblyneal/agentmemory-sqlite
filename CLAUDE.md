@@ -60,6 +60,11 @@ The Engine keeps the three primitives (Worker/Function/Trigger) as its internal 
   The local embedder's worker is its own entry, `dist/local-worker.mjs`, which `local.ts` loads
   from beside its bundle (from source under tsx, `local-worker.ts`); keep the two in one output
   directory.
+- **Backups**: file-backed `mem::backup` and `mem::backup-sweep` serialize their work and
+  run `VACUUM INTO` and integrity checking on `dist/backup-worker.mjs`. Snapshot counts describe
+  the copy: live writes can continue while it is made. The in-memory Engine uses the synchronous
+  fallback. An interrupted worker's temporary file is removed when its exit is observed; a daemon
+  crash can leave it behind.
 - **Test**: vitest, in three projects (`vitest.config.ts`): `npm test` runs `shared` and `isolated`,
   `npm run test:integration` runs `integration` against a live daemon. A file shares one module
   graph per worker (`shared`, `isolate: false`) unless it calls `vi.mock`/`vi.doMock` or is in

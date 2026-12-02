@@ -149,6 +149,58 @@ describe("inproc maintenance functions", () => {
     expect(readdirSync(dir).filter((f) => /^agentmemory-backup-.*\.sqlite$/.test(f))).toHaveLength(1);
   });
 
+  it("lets other event-loop work run while the daily backup is in progress", async () => {
+    process.env.AGENTMEMORY_SQLITE_PATH = join(dir, "state.sqlite");
+    try {
+      let finished = false;
+      const backup = sdk.trigger({ function_id: "mem::backup-sweep", payload: {} }).then(() => { finished = true; });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(finished).toBe(false);
+      await backup;
+      expect(readdirSync(dir).filter((f) => /^agentmemory-backup-.*\.sqlite$/.test(f))).toHaveLength(1);
+    } finally {
+      delete process.env.AGENTMEMORY_SQLITE_PATH;
+    }
+  });
+
+  it("serializes overlapping backups and copies completed writes", async () => {
+    const first = call("/agentmemory/backup", { dir });
+    const second = call("/agentmemory/backup", { dir });
+    sdk.store.set(KV.observations("s1"), "concurrent", observation("concurrent", "s1", "before backup"));
+    const responses = await Promise.all([first, second]);
+    expect(responses.map((r) => r.status)).toEqual([200, 200]);
+    const results = await Promise.all(responses.map((r) => r.json() as Promise<{ path: string; integrity: string }>));
+    expect(results.map((r) => r.integrity)).toEqual(["ok", "ok"]);
+    const snapshot = new DatabaseSync(results[1].path, { readOnly: true });
+    try {
+      expect((snapshot.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check).toBe("ok");
+      expect((snapshot.prepare("SELECT count(*) AS n FROM kv").get() as { n: number }).n).toBe(4);
+    } finally { snapshot.close(); }
+    expect(readdirSync(dir).filter((f) => f.startsWith("agentmemory-snapshot."))).toEqual([]);
+  });
+
+  it("keeps the snapshot valid when a write lands during backup", async () => {
+    sdk.store.set("fixture", "large", { data: "x".repeat(16 * 1024 * 1024) });
+    let finished = false;
+    const pending = call("/agentmemory/backup", { dir }).finally(() => { finished = true; });
+    const deadline = Date.now() + 5000;
+    while (!finished && Date.now() < deadline && !readdirSync(dir).some((name) => name.startsWith("agentmemory-snapshot."))) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(finished).toBe(false);
+    expect(readdirSync(dir).some((name) => name.startsWith("agentmemory-snapshot."))).toBe(true);
+    sdk.store.set(KV.observations("s1"), "during", observation("during", "s1", "during backup"));
+    const response = await pending;
+    expect(response.status).toBe(200);
+    const result = await response.json() as { path: string; integrity: string };
+    expect(result.integrity).toBe("ok");
+    const snapshot = new DatabaseSync(result.path, { readOnly: true });
+    try {
+      expect((snapshot.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check).toBe("ok");
+      expect((snapshot.prepare("SELECT count(*) AS n FROM kv WHERE scope = ?").get("fixture") as { n: number }).n).toBe(1);
+    } finally { snapshot.close(); }
+  });
+
   it("mem::backup fails loudly and leaves nothing behind when the snapshot cannot be written", async () => {
     const bad = join(dir, "missing", "deeper");
     const res = await call("/agentmemory/backup", { dir: bad });
