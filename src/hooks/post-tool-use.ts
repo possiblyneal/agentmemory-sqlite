@@ -34,7 +34,7 @@ async function main() {
   const toolName = data.tool_name;
   const toolInput = data.tool_input;
 
-  const { imageData, cleanOutput } = extractImageData(data.tool_response);
+  const { imageData, cleanOutput } = extractImageData(data.tool_response ?? data.tool_output);
   const cwd = hookCwd(data) || process.cwd();
 
   fetch(`${REST_URL}/agentmemory/observe`, {
