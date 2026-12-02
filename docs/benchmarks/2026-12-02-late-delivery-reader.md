@@ -4,14 +4,14 @@
 
 The pre-experiment tree was `80b7fa0`. Six development trials used the existing `eval:late-completions` runner, the same 20,000-Observation seed as the December 2 gate latency test, BM25, and no reranker or embedder. The client released Sessions over 50 ms, then used a 12-second workload with a 1,000 ms nominal think time and prompted every other step. The client deadline was the existing 2,500 ms. The runner waited another 15 seconds and read the daemon's Injection Records. The host's initial one-minute load ranged from 5.78 to 16.28. Both workloads ran on a shared host.
 
-| Scenario | Runs | Prompt calls | Delivered | Late nonempty Record | Unrecorded |
+| Scenario | Runs | Prompt calls | Delivered | Nonempty Record classified late | Unrecorded |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Two Sessions | 3 | 30 | 30 | 0 | 0 |
 | 32-Session burst | 3 | 283 | 189 | 22 | 72 |
 
-Late Records made up 22 of 211 recorded burst responses. The three burst runs recorded 8, 0 and 14 late completions at initial loads 9.39, 6.76 and 16.28. The longest measured lag was 5,397 ms. This comparison changed concurrent workload and observed different background load, so it cannot isolate the effect of Session concurrency. Session-start Injection was disabled in the sandbox. Request IDs are opaque and client-only. The runner pairs the daemon Record by Session, source and send window. Unrecorded includes calls that have no paired Record for any reason. A nonempty Record shows evidence was selected and says nothing about whether an Agent needed it.
+Late Records made up 22 of 211 recorded burst responses. The three burst runs recorded 8, 0 and 14 late completions at initial loads 9.39, 6.76 and 16.28. The longest send-to-Record interval among the runner’s pairs classified as late was 5,397 ms. This comparison changed concurrent workload and observed different background load, so it cannot isolate the effect of Session concurrency. Session-start Injection was disabled in the sandbox. Request IDs are opaque and client-only. The runner pairs the daemon Record by Session, source and send window. Unrecorded includes calls that have no paired Record for any reason. The runner treats any client error as a timeout for this classification. A nonempty Record shows evidence was selected and says nothing about whether an Agent needed it.
 
-Run `npm run eval:late-completions` with `--seed` set to the gate latency fixture, `--runs 3 --spread 50 --duration 12000 --prompt-every 2 --think 1000` and `--sessions 2` or `--sessions 32`. Summarize the `bySource["prompt-submit"]` counts in the six saved run files. [Gate latency fixture](2026-12-02-prompt-injection-direct-lan.md) [Prior late Record study](2026-11-30-late-completions.md)
+Run `npm run eval:late-completions` with `--seed` set to the gate latency fixture, `--runs 3 --spread 50 --duration 12000 --prompt-every 2 --think 1000` and a fresh `--out` directory. Run `--label two-sessions --sessions 2` and `--label burst --sessions 32` in that directory. Summarize the `bySource["prompt-submit"]` counts in the six saved run files. [Gate latency fixture](2026-12-02-prompt-injection-direct-lan.md) [Prior late Record study](2026-11-30-late-completions.md)
 
 ## Exact request pairing
 
@@ -48,4 +48,4 @@ To reproduce, ask the reader for JSON with the exact target path and complete re
 
 ## Verdict
 
-**Finding.** Under the measured bursts, the daemon recorded nonempty Injections for hooks that had already timed out. In the fixed-text reader, a late decision could still support repair, at the cost of another call, but it arrived after the first proposal had started. Retry on a quiet host and with independently scored historical edits to estimate the rate and cost under routine work. The study makes no change to production timeouts.
+**Finding.** In measured bursts, the deadline-bound client timed out on requests that had nonempty daemon Records by the post-run read. In the fixed-text reader, a late decision could still support repair, at the cost of another call, but it arrived after the first proposal had started. Retry on a quiet host and with independently scored historical edits to estimate the rate and cost under routine work. The study makes no change to production timeouts.
