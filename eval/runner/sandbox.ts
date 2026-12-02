@@ -118,6 +118,7 @@ export function sandboxEnv(
   llm: boolean,
   compress = true,
   derived = false,
+  offlineStartup = false,
 ) {
   const shell = shellEnv();
   const env: Record<string, string> = {
@@ -128,6 +129,9 @@ export function sandboxEnv(
     EVICTION_ENABLED: "false",
     AGENTMEMORY_MODEL_CACHE_DIR: modelCacheDir,
   };
+  if (offlineStartup) {
+    return { ...env, AGENTMEMORY_PROMPT_RERANK: "off", AGENTMEMORY_INJECT_CONTEXT: "true", RERANK_ENABLED: "false" };
+  }
   for (const [key, value] of Object.entries(shell)) {
     if (key.startsWith("HF_") && value !== undefined) env[key] = value;
   }
@@ -189,6 +193,17 @@ export function sandboxEnv(
   return env;
 }
 
+function frozenClock(at: number): string {
+  const source = `const fixed = ${JSON.stringify(at)};
+    const nativeDate = Date;
+    globalThis.Date = new Proxy(nativeDate, {
+      apply: () => new nativeDate(fixed).toString(),
+      construct: (ctor, args, target) => Reflect.construct(ctor, args.length ? args : [fixed], target),
+      get: (ctor, field, receiver) => field === "now" ? () => fixed : Reflect.get(ctor, field, receiver),
+    });`;
+  return "data:text/javascript," + encodeURIComponent(source);
+}
+
 export async function startSandbox(opts: {
   instance: number;
   embeddings: EmbeddingMode;
@@ -203,6 +218,8 @@ export async function startSandbox(opts: {
   config?: Record<string, unknown>;
   // A built CLI other than this tree's, so one run can compare two builds.
   cli?: string;
+  clockAt?: number;
+  offlineStartup?: boolean;
 }): Promise<Sandbox> {
   const cli = opts.cli ? resolve(opts.cli) : resolve(REPO_ROOT, "dist/cli.mjs");
   if (!existsSync(cli)) throw new Error(`${cli} not found; run npm run build first`);
@@ -235,9 +252,10 @@ export async function startSandbox(opts: {
       db.close();
     }
   }
+  const preload = opts.clockAt === undefined ? [] : ["--import", frozenClock(opts.clockAt)];
   const child: ChildProcess = spawn(
     process.execPath,
-    [cli, "--instance", String(opts.instance)],
+    [...preload, cli, "--instance", String(opts.instance)],
     {
       env: sandboxEnv(
         resolve(dir, "home"),
@@ -247,6 +265,7 @@ export async function startSandbox(opts: {
         opts.llm === true,
         opts.compress !== false,
         opts.derived === true,
+        opts.offlineStartup === true,
       ),
       stdio: ["ignore", log, log],
     },

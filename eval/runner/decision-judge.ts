@@ -88,6 +88,7 @@ export async function decisionOutcomes(
   probes: Probe[],
   judge: Judge,
   replayed: ReadonlySet<string>,
+  startupOnly = false,
 ): Promise<DecisionOutcome[]> {
   const byId = new Map(key.decisions.map((d) => [d.id, d]));
   const start = probes.find((p) => p.kind === "session-start" && !p.failed)?.text ?? "";
@@ -100,7 +101,11 @@ export async function decisionOutcomes(
       const decision = byId.get(id);
       if (!decision) continue;
       if (!replayed.has(decision.sessionId)) {
-        out.push({ decisionId: id, turn: expected.turn, reachable: false, sessionStart: false, promptSubmit: false, promptSubmitByTurn: false });
+        out.push({ decisionId: id, turn: expected.turn, reachable: false, sessionStart: false, promptSubmit: false, ...(!startupOnly && { promptSubmitByTurn: false }) });
+        continue;
+      }
+      if (startupOnly) {
+        out.push({ decisionId: id, turn: expected.turn, reachable: true, sessionStart: await judge.delivers(decision, start), promptSubmit: false });
         continue;
       }
       const [sessionStart, promptSubmit] = await Promise.all([judge.delivers(decision, start), judge.delivers(decision, prompt)]);

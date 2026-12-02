@@ -45,6 +45,7 @@ import { startHindsight } from "./hindsight.js";
 import { openSplit, selectSplit, type Split } from "./split.js";
 import { composeQuery, isQueryArm, QUERY_ARMS, type QueryArmOptions } from "./replay-query-arm.js";
 import { parseMaintenance, type MaintenancePass } from "./replay-maintenance.js";
+import { readStartupArchive, startupInputFingerprint, type StartupArchive } from "./startup-archive.js";
 
 const REPO_TMP = resolve(dirname(fileURLToPath(import.meta.url)), "../../tmp");
 const SEARCH_LIMIT = 5;
@@ -72,6 +73,8 @@ interface Options {
   split: Split;
   keyedOnly: boolean;
   decisionKey: boolean;
+  startupOnly?: boolean;
+  cachedDecisions?: boolean;
   keyPath?: string;
   rulesArm: "none" | "corrections";
   attribute: boolean;
@@ -95,7 +98,7 @@ function parseOptions(): Options {
       "min-turns": { type: "string", default: "2" },
       "max-prompts": { type: "string", default: "40" },
       instance: { type: "string", default: "9" },
-      embeddings: { type: "string", default: "local" },
+      embeddings: { type: "string" },
       llm: { type: "boolean", default: false },
       "llm-summary": { type: "boolean", default: false },
       derived: { type: "boolean", default: false },
@@ -104,6 +107,8 @@ function parseOptions(): Options {
       split: { type: "string" },
       "keyed-only": { type: "boolean", default: false },
       "decision-key": { type: "boolean", default: false },
+      "startup-only": { type: "boolean", default: false },
+      "cached-decisions": { type: "boolean", default: false },
       key: { type: "string" },
       "rules-arm": { type: "string", default: "none" },
       attribute: { type: "boolean", default: false },
@@ -148,8 +153,9 @@ function parseOptions(): Options {
     console.error(`--out must be under ${REPO_TMP}, got: ${out}`);
     process.exit(2);
   }
-  if (values.embeddings !== "local" && values.embeddings !== "none") {
-    console.error(`--embeddings must be local or none, got: ${values.embeddings}`);
+  const embeddings = values.embeddings ?? (values["startup-only"] ? "none" : "local");
+  if (embeddings !== "local" && embeddings !== "none") {
+    console.error(`--embeddings must be local or none, got: ${embeddings}`);
     process.exit(2);
   }
   if (values.backend !== "agentmemory" && values.backend !== "hindsight") {
@@ -167,7 +173,7 @@ function parseOptions(): Options {
     process.exit(2);
   }
   const llm = values.llm === true || llmSummary || values.backend === "hindsight";
-  if (values.backend === "hindsight" && values.embeddings === "none") {
+  if (values.backend === "hindsight" && embeddings === "none") {
     console.error("--backend hindsight always embeds locally; drop --embeddings none");
     process.exit(2);
   }
@@ -213,6 +219,16 @@ function parseOptions(): Options {
     console.error("--decision-key judges agentmemory's Injection text over every scored Session; drop --backend hindsight and --keyed-only");
     process.exit(2);
   }
+  if (values["startup-only"] && (!values["from-checkpoints"] || embeddings !== "none" || values.attribute
+    || values["rules-arm"] !== "none" || values.maintenance || values["external-corpus"] || queryArm !== "control")) {
+    throw new Error("--startup-only needs unmodified BM25 archived checkpoints");
+  }
+  if (values["cached-decisions"] && !(values["decision-key"] && values["startup-only"])) {
+    throw new Error("--cached-decisions needs --decision-key and --startup-only");
+  }
+  if (values["startup-only"] && values["decision-key"] && !values["cached-decisions"]) {
+    throw new Error("startup-only decision scoring requires a frozen --cached-decisions file");
+  }
   if (values.attribute && !(values["decision-key"] && values["from-checkpoints"])) {
     console.error("--attribute reads each origin Session's Summary from the restored checkpoint; pass --decision-key and --from-checkpoints");
     process.exit(2);
@@ -245,7 +261,7 @@ function parseOptions(): Options {
     minTurns: positive("min-turns", values["min-turns"] as string),
     maxPrompts: positive("max-prompts", values["max-prompts"] as string),
     instance: positive("instance", values.instance as string),
-    embeddings: values.embeddings,
+    embeddings,
     llm,
     llmSummary,
     derived: values.derived === true,
@@ -254,6 +270,8 @@ function parseOptions(): Options {
     split: openSplit(values.split, "replay"),
     keyedOnly: values["keyed-only"] === true,
     decisionKey: values["decision-key"] === true,
+    ...(values["startup-only"] && { startupOnly: true }),
+    ...(values["cached-decisions"] && { cachedDecisions: true }),
     keyPath: values.key ? resolve(values.key) : undefined,
     rulesArm,
     attribute: values.attribute === true,
@@ -278,14 +296,23 @@ function parseOptions(): Options {
 interface DecisionScoring {
   key: DecisionKey;
   judge: Judge;
+  startupOnly?: boolean;
 }
 
 function openDecisionScoring(opts: Options): DecisionScoring | undefined {
   if (!opts.decisionKey) return undefined;
-  return {
-    key: readDecisionKey(opts.keyPath ?? DECISION_KEY_PATH),
-    judge: createJudge(providerComplete(), openVerdictCache(opts.keyPath ? `${opts.keyPath}.verdicts.ndjson` : DECISION_VERDICTS_PATH)),
-  };
+  const cache = openVerdictCache(opts.keyPath ? `${opts.keyPath}.verdicts.ndjson` : DECISION_VERDICTS_PATH);
+  const judge: Judge = opts.cachedDecisions
+    ? {
+      async delivers(decision, text) {
+        if (!text.trim()) return false;
+        const verdict = cache.get(decision.id, text);
+        if (verdict === undefined) throw new Error("frozen cache lacks a startup decision judgment");
+        return verdict;
+      },
+    }
+    : createJudge(providerComplete(), cache);
+  return { key: readDecisionKey(opts.keyPath ?? DECISION_KEY_PATH), judge, startupOnly: opts.startupOnly };
 }
 
 async function withDecisions(
@@ -297,7 +324,7 @@ async function withDecisions(
 ): Promise<SessionScore> {
   if (!scoring) return score;
   const replayed = new Set(ingested.map((s) => s.id));
-  return { ...score, decisions: await decisionOutcomes(session, scoring.key, probes, scoring.judge, replayed) };
+  return { ...score, decisions: await decisionOutcomes(session, scoring.key, probes, scoring.judge, replayed, scoring.startupOnly) };
 }
 
 async function withAttribution(score: SessionScore, key: DecisionKey, judge: Judge, sqlitePath: string): Promise<SessionScore> {
@@ -415,6 +442,7 @@ async function probeSession(
   maxPrompts: number,
   resolver: Resolver,
   queryArm: QueryArmOptions,
+  startupOnly = false,
 ): Promise<Probe[]> {
   const probes: Probe[] = [];
   const belowFloor = new Set<Probe>();
@@ -432,6 +460,10 @@ async function probeSession(
   };
 
   await attempt("session-start", 0, injection("session/start", { sessionId: session.id, project: session.project, cwd: session.cwd }));
+  if (startupOnly) {
+    if (probes[0].failed) throw new Error("startup probe failed");
+    return probes;
+  }
   for (const [i, turn] of session.userTurns.slice(0, maxPrompts).entries()) {
     const arm = queryArm.terseOnly && !isTersePrompt(turn.text) ? "control" : queryArm.arm;
     const prompt = composeQuery(
@@ -637,7 +669,6 @@ function writeRun(
   providers: Record<string, unknown>,
   extra: { minutes: number } & Record<string, unknown>,
 ): void {
-  const summary = summarizeReplay(scores, meta, opts.atypical);
   const run = {
     date: new Date().toISOString(),
     options: { ...opts, root: undefined, out: undefined, queryArm: undefined },
@@ -645,6 +676,25 @@ function writeRun(
     providers,
     ...extra,
   };
+  if (opts.startupOnly) {
+    const all = scores.flatMap((score) => score.decisions ?? []);
+    const reachable = all.filter((decision) => decision.reachable);
+    const hit = reachable.filter((decision) => decision.sessionStart).length;
+    const summary = {
+      sessions: scores.length,
+      failedProbes: scores.reduce((count, score) => count + score.failedProbes, 0),
+      sessionStartChars: scores.reduce((count, score) => count + score.injectionChars, 0),
+      ...(opts.decisionKey && { decisionRecall: {
+        items: reachable.length,
+        unreachable: all.length - reachable.length,
+        sessionStart: { n: reachable.length, hit, share: reachable.length ? hit / reachable.length : null },
+      } }),
+    };
+    writeJsonAtomic(join(opts.out, "summary.json"), { run, summary });
+    console.log(JSON.stringify(summary));
+    return;
+  }
+  const summary = summarizeReplay(scores, meta, opts.atypical);
   writeJsonAtomic(join(opts.out, "summary.json"), { run, summary });
   writeFileAtomic(join(opts.out, "worst-cases.md"), worstCasesMarkdown(scores));
   const { byProject, typical, ...pooled } = summary;
@@ -696,10 +746,17 @@ async function writeRules(baseUrl: string, session: ReplaySession, ingested: Rep
   return rules.length;
 }
 
-async function probeCheckpoints(opts: Options, loaded: Loaded, scored: Set<string>, ndjson: string, decisions?: DecisionScoring): Promise<void> {
+async function probeCheckpoints(
+  opts: Options,
+  loaded: Loaded,
+  scored: Set<string>,
+  ndjson: string,
+  decisions?: DecisionScoring,
+  startup?: { archive: StartupArchive; digest: string; certify: () => Promise<void> },
+): Promise<void> {
   defaultUnlessShellSet("AGENTMEMORY_INJECT_CONTEXT", "true");
   const dir = opts.fromCheckpoints!;
-  const checkpoints = JSON.parse(readFileSync(join(dir, MANIFEST), "utf8")) as Checkpoint[];
+  const checkpoints = startup?.archive.checkpoints ?? JSON.parse(readFileSync(join(dir, MANIFEST), "utf8")) as Checkpoint[];
   // The save pass drew its own split; probing outside this pass's split would
   // score holdout Sessions without opening the holdout.
   const outside = checkpoints.filter((c) => !scored.has(c.sessionId));
@@ -730,6 +787,8 @@ async function probeCheckpoints(opts: Options, loaded: Loaded, scored: Set<strin
       instance: opts.instance,
       embeddings: opts.embeddings,
       seed: join(dir, checkpoint.file),
+      clockAt: startup?.archive.clockAt,
+      offlineStartup: opts.startupOnly,
       config: pass?.eviction && { eviction: pass.eviction },
     });
     try {
@@ -742,12 +801,16 @@ async function probeCheckpoints(opts: Options, loaded: Loaded, scored: Set<strin
       bytesEnd = liveStoreBytes(sandbox.sqlitePath);
       if (bytesStart === 0) bytesStart = bytesEnd;
       const resolver: Resolver = { observations: new Map(), sessions: new Map() };
-      for (const s of ingested) await recordIngested(sandbox.baseUrl, s, resolver);
+      if (!opts.startupOnly) for (const s of ingested) await recordIngested(sandbox.baseUrl, s, resolver);
       await recordExternal(sandbox.baseUrl, opts, session, resolver);
       const written = opts.rulesArm === "corrections" ? await writeRules(sandbox.baseUrl, session, ingested) : undefined;
-      const probes = await probeSession(sandbox.baseUrl, session, opts.maxPrompts, resolver, opts.queryArm);
+      const probes = await probeSession(sandbox.baseUrl, session, opts.maxPrompts, resolver, opts.queryArm, opts.startupOnly);
       const rules = written === undefined ? {} : { rules: { written, ...pinnedRules(session, ingested, probes) } };
-      const base = { ...scoreSession(session, deriveAnswerKey(session, ingested), probes), ...rules, ...(await injectionGate(sandbox.baseUrl)) };
+      const base = {
+        ...scoreSession(session, deriveAnswerKey(session, ingested), probes),
+        ...rules,
+        ...(opts.startupOnly ? { startupText: probes[0].text ?? "" } : await injectionGate(sandbox.baseUrl)),
+      };
       const decided = await withDecisions(base, session, ingested, probes, decisions);
       const score = opts.attribute && decisions ? await withAttribution(decided, decisions.key, decisions.judge, sandbox.sqlitePath) : decided;
       scores.push(score);
@@ -761,7 +824,9 @@ async function probeCheckpoints(opts: Options, loaded: Loaded, scored: Set<strin
       await sandbox.stop();
     }
   }
+  await startup?.certify();
   writeRun(opts, scores, { storeBytesStart: bytesStart, storeBytesEnd: bytesEnd }, agentmemoryProviders(opts), {
+    ...(startup && { startupCohortSha256: startup.digest }),
     selection: selectionOf(scored),
     checkpoints: dir,
     maintenance: pass && { pass: pass.name, lastCheckpointBytesBeforePass: bytesBeforePass },
@@ -856,13 +921,36 @@ async function main(): Promise<void> {
   console.log(`replaying ${sessions.length} Sessions from ${Object.keys(perProject).length} projects (${opts.projects.length} directories) into ${opts.backend}`);
   mkdirSync(opts.out, { recursive: true });
   const ndjson = join(opts.out, "scores.ndjson");
+  const archive = opts.startupOnly ? readStartupArchive(opts.fromCheckpoints!) : undefined;
+  let startup: Parameters<typeof probeCheckpoints>[5];
+  if (archive) {
+    if (archive.split !== opts.split) throw new Error("startup replay must use the archive's replay split");
+    const inputs = join(opts.out, "startup-inputs.json");
+    const { resume, out, instance, ...cohortOpts } = opts;
+    const keyFiles = opts.decisionKey
+      ? [opts.keyPath ?? DECISION_KEY_PATH, opts.keyPath ? `${opts.keyPath}.verdicts.ndjson` : DECISION_VERDICTS_PATH]
+      : [];
+    const computeFingerprint = () => startupInputFingerprint(archive, loaded.sessions, keyFiles, cohortOpts);
+    const digest = await computeFingerprint();
+    const fingerprint = JSON.stringify({ digest, out, instance });
+    if (resume) {
+      if (JSON.parse(readFileSync(inputs, "utf8")) !== fingerprint) throw new Error("startup replay inputs changed since the first probe");
+    } else writeJsonAtomic(inputs, fingerprint);
+    startup = {
+      archive,
+      digest,
+      async certify() {
+        if (await computeFingerprint() !== digest) throw new Error("startup replay inputs changed during the probe");
+      },
+    };
+  }
   startNdjson(ndjson, opts.resume && opts.fromCheckpoints !== undefined);
   if (decisions) {
     const warning = unreachableWarning(unreachableOrigins(decisions.key, new Set(sessions.map((x) => x.id))));
     if (warning) console.error(`warning: ${warning}`);
   }
   writeJsonAtomic(join(opts.out, "sessions.json"), sessions.map((x) => x.id));
-  if (opts.fromCheckpoints) return probeCheckpoints(opts, loaded, scored, ndjson, decisions);
+  if (opts.fromCheckpoints) return probeCheckpoints(opts, loaded, scored, ndjson, decisions, startup);
 
   const checkpointDir = join(opts.out, "checkpoints");
   const { checkpoints, ingested, resumeAt, seed }: SavePass =

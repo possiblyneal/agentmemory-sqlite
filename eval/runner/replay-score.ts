@@ -66,7 +66,7 @@ export interface DecisionOutcome {
   promptSubmit: boolean;
   // Delivered by a prompt-context Injection of its Session at its turn or an
   // earlier one since the last compaction before it.
-  promptSubmitByTurn: boolean;
+  promptSubmitByTurn?: boolean;
   where?: MissLabel;
 }
 
@@ -77,6 +77,7 @@ export interface SessionScore {
   turns: number;
   failedProbes: number;
   injectionChars: number;
+  startupText?: string;
   items: ScoredItem[];
   outcomes: KeyOutcome[];
   decisions?: DecisionOutcome[];

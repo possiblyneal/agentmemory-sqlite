@@ -2,13 +2,19 @@ import { existsSync, readFileSync } from "node:fs";
 import { readNdjson } from "./durable.js";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readStartupArchive } from "./startup-archive.js";
 import { cumulativeLine, mcnemarExact, pairDecisions, refuseFailedSummaries, type DecisionRow } from "./compare-core.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const ARMS = join(REPO_ROOT, "tmp", "eval-arms");
 
 interface Summary {
-  run: { checkpoints?: string; llm?: { failedSummarizeCalls?: number } };
+  run: {
+    checkpoints?: string;
+    llm?: { failedSummarizeCalls?: number };
+    startupCohortSha256?: string;
+    options?: { startupOnly?: boolean; decisionKey?: boolean };
+  };
   summary: Record<string, unknown>;
 }
 
@@ -37,6 +43,7 @@ function loadRun(arg: string): LoadedRun {
     const runJson = [join(summary.run.checkpoints, "run.json"), join(dir, "..", "save", "checkpoints", "run.json")].find((f) => existsSync(f));
     if (!runJson) throw new Error(`${arg}: cannot read the save pass's run.json under ${summary.run.checkpoints}, so its failed summarize calls are unknown`);
     saved = JSON.parse(readFileSync(runJson, "utf8")) as Summary["run"];
+    if (summary.run.options?.startupOnly) readStartupArchive(dirname(runJson));
   }
   const failedSummarizeCalls = summary.run.llm?.failedSummarizeCalls ?? saved?.llm?.failedSummarizeCalls;
   return { label: arg, rows, summary, failedSummarizeCalls };
@@ -65,13 +72,33 @@ function main() {
     process.exit(1);
   }
   const [runA, runB] = runs;
+  const startup = runs.some((run) => run.summary.run.options?.startupOnly);
+  if (startup) {
+    const digest = runA.summary.run.startupCohortSha256;
+    if (!digest || !/^[0-9a-f]{64}$/.test(digest) || runs.some((run) => !run.summary.run.checkpoints
+      || !run.summary.run.options?.startupOnly || run.summary.run.startupCohortSha256 !== digest)) {
+      throw new Error("startup-only arms require the same checkpoint, transcript, key and verdict inputs");
+    }
+    if (runs.some((run) => !run.summary.run.options?.decisionKey || run.summary.summary.failedProbes !== 0)) {
+      throw new Error("startup-only comparison requires two successful scored probes");
+    }
+    if (runs.some((run) => run.rows.some((row) => row.decisions?.some((decision) =>
+      decision.promptSubmit !== false || decision.promptSubmitByTurn !== undefined)))) {
+      throw new Error("startup-only arms cannot include prompt-submit verdicts");
+    }
+  }
   const p = pairDecisions(runA.rows, runB.rows);
-  console.log(`decision items delivered by either surface, ${p.both + p.aOnly + p.bOnly + p.neither} paired reachable items`);
+  const paired = p.both + p.aOnly + p.bOnly + p.neither;
+  if (startup && runs.some((run) => run.rows.reduce((count, row) =>
+    count + (row.decisions ?? []).filter((decision) => decision.reachable !== false).length, 0) !== paired)) {
+    throw new Error("startup-only arms did not produce the same reachable decision items");
+  }
+  console.log(`decision items delivered ${startup ? "at session start" : "by either surface"}, ${paired} paired reachable items`);
   console.log(`  A ${runA.label}: ${p.aDelivered}`);
   console.log(`  B ${runB.label}: ${p.bDelivered}`);
   console.log(`  both ${p.both}   A-only ${p.aOnly}   B-only ${p.bOnly}   neither ${p.neither}`);
   console.log(`  exact McNemar p (two-sided) = ${mcnemarExact(p.aOnly, p.bOnly).toPrecision(3)}`);
-  console.log(cumulativeLine(runA, runB));
+  if (!startup) console.log(cumulativeLine(runA, runB));
 
   const left = numericLeaves(runA.summary.summary);
   const right = numericLeaves(runB.summary.summary);

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { failedSessionIndex, parseArmArgs, probeArgs, truncateSavePass } from "./arm-core.js";
 import { writeFileAtomic } from "./durable.js";
 import { MANIFEST } from "./replay-checkpoints.js";
+import { readStartupArchive } from "./startup-archive.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const MAX_SAVE_ATTEMPTS = 40;
@@ -73,11 +74,14 @@ function dropFailedCheckpoints(checkpointDir: string, failedIndex: number) {
 }
 
 async function main() {
-  const { ref, label, replayArgs } = parseArmArgs(process.argv.slice(2));
+  const { ref, label, replayArgs, archive, captureStartup } = parseArmArgs(process.argv.slice(2));
+  const archived = archive ? resolve(archive) : undefined;
+  if (archived) readStartupArchive(archived);
   const armDir = join(REPO_ROOT, "tmp", "eval-arms", label);
   const tree = join(armDir, "tree");
   const save = join(armDir, "out", "save");
-  const probe = join(armDir, "out", "probe");
+  const probePhase = captureStartup ? "startup-capture" : "probe";
+  const probe = join(armDir, "out", probePhase);
   const ready = join(armDir, "ready");
   if (existsSync(armDir) && !existsSync(ready)) throw new Error(`${armDir} exists but its setup never finished; remove the arm or pick a fresh --label`);
   if (existsSync(ready)) {
@@ -102,8 +106,8 @@ async function main() {
   }
   const treeOut = (name: string) => join(tree, "tmp", "arm-out", name);
 
-  const checkpointDir = join(save, "checkpoints");
-  let saved = savePassFinishedClean(checkpointDir);
+  const checkpointDir = archived ?? join(save, "checkpoints");
+  let saved = archived !== undefined || savePassFinishedClean(checkpointDir);
   if (!saved) rmSync(join(checkpointDir, "run.json"), { force: true });
   for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS && !saved; attempt++) {
     const resume = existsSync(join(checkpointDir, MANIFEST)) ? ["--resume"] : [];
@@ -116,7 +120,11 @@ async function main() {
 
   for (let attempt = 1; attempt <= MAX_PROBE_ATTEMPTS; attempt++) {
     console.log(`probe pass attempt ${attempt}`);
-    const { code } = await replayPass(tree, [...probeArgs(replayArgs), "--from-checkpoints", join(tree, "tmp", "arm-out", "save", "checkpoints"), "--decision-key", "--out", treeOut("probe")], join(armDir, "probe.log"), false);
+    const scoreArgs = captureStartup ? [] : ["--decision-key"];
+    const resume = archived && existsSync(join(probe, "scores.ndjson")) ? ["--resume"] : [];
+    const { code } = await replayPass(tree, [
+      ...probeArgs(replayArgs), "--from-checkpoints", checkpointDir, ...scoreArgs, ...resume, "--out", treeOut(probePhase),
+    ], join(armDir, "probe.log"), false);
     if (code === 0) {
       console.log(`arm ${label} done: ${probe}`);
       return;

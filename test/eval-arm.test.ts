@@ -4,6 +4,17 @@ import { parseArmArgs, probeArgs, resumePlan, failedSessionIndex } from "../eval
 const cp = (index: number) => ({ sessionId: `id${index}`, file: `${String(index).padStart(3, "0")}-id${index}.sqlite`, ingested: [] as string[] });
 
 describe("parseArmArgs", () => {
+  it("keeps explicit archived capture flags out of forwarded replay arguments", () => {
+    expect(parseArmArgs(["--ref", "main", "--label", "archive", "--archive=/home/test/frozen", "--capture-startup", "--startup-only"])).toEqual({
+      ref: "main",
+      label: "archive",
+      archive: "/home/test/frozen",
+      captureStartup: true,
+      replayArgs: ["--startup-only"],
+    });
+    expect(() => parseArmArgs(["--ref", "main", "--label", "archive", "--capture-startup"])).toThrow(/--archive and --startup-only/);
+  });
+
   it("takes ref and label and forwards every other flag to the replay passes", () => {
     expect(parseArmArgs(["--ref", "main", "--label", "before", "--projects=a,b", "--cap", "40"])).toEqual({
       ref: "main",
