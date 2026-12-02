@@ -35,6 +35,17 @@ describe("verifiedMoves", () => {
     expect(verifiedMoves([lesson("a", "kb")], sessions(), { kb: origin })).toEqual([]);
   });
 
+  it("requires evidence that another origin claimed the bare name", () => {
+    expect(verifiedMoves([lesson("a", "kb")], sessions(), {})).toEqual([]);
+  });
+
+  it("leaves the project alone when an existing checkout has no origin", () => {
+    const unverified = join(root, "unverified");
+    execFileSync("git", ["init", "-q", unverified]);
+    const allSessions = [...sessions(), session("kb", unverified)];
+    expect(verifiedMoves([lesson("a", "kb")], allSessions, { kb: "x" })).toEqual([]);
+  });
+
   it("does not guess when no sibling hashes to the origin", () => {
     const other = [session("kb", root), session("kb-abcdef", root)];
     expect(verifiedMoves([lesson("a", "kb")], other, { kb: "x" })).toEqual([]);

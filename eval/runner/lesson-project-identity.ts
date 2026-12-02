@@ -38,7 +38,6 @@ function readStore(path: string): { lessons: Lesson[]; sessions: Session[] } {
 }
 
 function liveOrigin(cwd: string): string | undefined {
-  if (!existsSync(cwd)) return undefined;
   try {
     return execFileSync("git", ["-C", cwd, "config", "--get", "remote.origin.url"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
       .trim()
@@ -61,11 +60,12 @@ export function verifiedMoves(lessons: Lesson[], sessions: Session[], claims: Re
   for (const from of new Set(lessons.filter((l) => !l.deleted && l.project).map((l) => l.project!))) {
     const siblings = [...projects].filter((p) => p.startsWith(`${from}-`) && /^[0-9a-f]{6}$/.test(p.slice(from.length + 1)));
     const cwds = new Set(sessions.filter((s) => s.project === from && s.cwd).map((s) => s.cwd));
-    const origins = [...cwds].map(liveOrigin).filter((o): o is string => !!o);
-    if (origins.length === 0 || new Set(origins).size !== 1) continue;
-    const origin = origins[0]!;
+    const origins = [...cwds].filter((cwd) => existsSync(cwd)).map(liveOrigin);
+    const origin = origins[0];
+    if (!origin || new Set(origins).size !== 1) continue;
     const to = siblings.find((p) => p.endsWith(`-${suffixOf(origin)}`));
-    if (!to || claims[from] === origin) continue;
+    const claim = Object.hasOwn(claims, from) ? claims[from] : undefined;
+    if (!to || typeof claim !== "string" || !claim || claim === origin) continue;
     moves.push({ from, to, origin, checkouts: origins.length, lessonIds: lessons.filter((l) => !l.deleted && l.project === from).map((l) => l.id) });
   }
   return moves;
