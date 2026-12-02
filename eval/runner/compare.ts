@@ -79,8 +79,18 @@ function main() {
       || !run.summary.run.options?.startupOnly || run.summary.run.startupCohortSha256 !== digest)) {
       throw new Error("startup-only arms require the same checkpoint, transcript, key and verdict inputs");
     }
-    if (runs.some((run) => !run.summary.run.options?.decisionKey || run.summary.summary.failedProbes !== 0)) {
-      throw new Error("startup-only comparison requires two successful scored probes");
+    for (const run of runs) {
+      const decisions = run.rows.flatMap((row) => row.decisions ?? []);
+      const reachable = decisions.filter((decision) => decision.reachable !== false);
+      const reported = run.summary.summary.decisionRecall as {
+        items?: number; unreachable?: number; sessionStart?: { n?: number; hit?: number };
+      } | undefined;
+      if (!run.summary.run.options?.decisionKey || run.summary.summary.failedProbes !== 0
+        || reported?.items !== reachable.length || reported.unreachable !== decisions.length - reachable.length
+        || reported.sessionStart?.n !== reachable.length
+        || reported.sessionStart.hit !== reachable.filter((decision) => decision.sessionStart === true).length) {
+        throw new Error("startup-only comparison requires two successful scored probes");
+      }
     }
     if (runs.some((run) => run.rows.some((row) => row.decisions?.some((decision) =>
       decision.promptSubmit !== false || decision.promptSubmitByTurn !== undefined)))) {
