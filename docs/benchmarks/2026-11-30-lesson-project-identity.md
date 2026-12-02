@@ -6,27 +6,28 @@
 
 ## Headline
 
-6 of 689 live Lessons (0.9%) were unreachable from the repo that wrote them: all 6 are filed under `knowledge-base`, a name that repo's checkout no longer resolves to (it resolves to `knowledge-base-30002c`). In a disposable copy, moving them there raised the 6 Lessons found in the top 10 by their own situation text from 0 to 6, with 0 leaks. The loss is real but small, and one repo wide. No production change.
+6 of 689 live Lessons (0.9%) were filed under `knowledge-base`. The surviving checkouts of Sessions with that project point to `knowledge-base-30002c`. Moving the six Lessons there in memory raised the number found in the top 10 by their own situation text from 0 to 6. Each queried Lesson was absent from its results across the 22 other projects checked after the move.
 
 ## Method
 
 - **Unreachable.** `mem::lesson-recall` and `searchLessons` filter on the exact project string, so a Lesson under a name no Session of the repo uses is invisible to it whatever the query.
-- **Eligible mismatch.** Lessons of project P move to its sibling `P-<6 hex>` only when every Session of P whose `cwd` still exists sits in a checkout whose own `git config remote.origin.url` hashes (`sha1`, 6 hex, as `disambiguate()` does) to that suffix, and `~/.agentmemory/project-names.json` shows the bare name claimed by a different origin. The stored project string is not the evidence; the checkout's git config is.
-- **Move.** Applied to an in-memory copy only; the live store, the daemon and the repair script's `RENAMES` are unchanged.
-- **Paired probe.** Per moved Lesson, the query is its own `context` (the situation it was saved for), asked as the project the repo resolves to now. Control is the store as it is; treatment is the copy with the move applied. The `context` text is indexed, so this is an upper bound on findability, not a measure of how often a real prompt matches.
-- **Controls.** The same queries are asked as `knowledge-base` (the bare name, now claimed by another repo) and `knowledge-base-app` (a Session project of that other repo), and as each of the 22 other projects that hold Lessons. A moved Lesson must not appear in any of them after the move.
+- **Eligible mismatch.** The runner uses surviving Session checkouts to infer a destination for all Lessons of project P. Each checkout must have the same Git origin, which must hash to a Session project's `P-<6 hex>` suffix (`sha1`, 6 hex, as `disambiguate()` does). The project-name registry must also show that a different origin claimed the bare name. This evidence is at project level.
+- **Move.** The probe moves Lessons in memory only.
+- **Paired probe.** The recorded run queried each Lesson's own indexed `context` against the destination project before and after the move. The current runner uses the indexed `content` when context is blank. The probe measures reachability for these queries. Real prompt match rates would require independent queries.
+- **Controls.** The same-name controls counted all moved Lessons returned per query. The other-project check counted whether the Lesson used to form a query appeared in that query's results after the move.
 
 ## Results
 
-Copied from `npm run eval:lesson-identity -- --store tmp/exp597/store.sqlite` (`tmp/exp597/result.json`).
+Historical results from `npm run eval:lesson-identity -- --store tmp/exp597/store.sqlite`. The current runner prints the report path under `tmp/lesson-identity-*/`.
 
 | Measure | Control | Treatment |
 |---|---|---|
 | Lessons of the repo findable under its current project, top 10 (of 6 queries) | 0 | 6 |
 | Of those, rank 1 | 0 | 6 |
 | Moved-Lesson hits seen by the same-name controls (`knowledge-base`, `knowledge-base-app`), 6 queries | 21 | 0 |
-| Moved-Lesson hits in the 22 other projects | not applicable | 0 |
-| Added to session start for the repo | 0 | 2,192 chars of `content` plus `context` for the 6 Lessons |
+| Appearances of the queried Lesson in results for the 22 other projects | — | 0 |
+
+The six moved rows contain 2,192 characters of `content` and `context`. The probe did not run session-start Injection.
 
 Other findings from the same read-only pass:
 
@@ -36,12 +37,12 @@ Other findings from the same read-only pass:
 
 ## Verdict
 
-Finding, not a shipped lever. The loss exists and is repairable with a verified move, but it is 6 Lessons in one repo, and the cause is a bare name that a different repo later claimed in `project-names.json`, which the save-time guard (#377) does not catch because `knowledge-base` still has Sessions. Moving the 6 Lessons in the live store is the Operator's call; the runner prints the move and applies nothing.
+The in-memory move recovered six Lessons on this probe. The save-time guard (#377) accepts `knowledge-base` because Sessions still use that name. The result supports checking project identity when a bare name has Sessions but surviving checkouts resolve to a sibling.
 
 ## Limits
 
-- n=6 Lessons in one repo; every figure above is that repo's.
-- Own-context queries are not independent of the index text. They show reachability, not the share of real prompts that would have matched.
+- The Recall comparison covers six Lessons moved from one project.
+- Surviving Session checkouts establish the likely project destination. The probe has no independent provenance for individual Lessons.
 - Only checkouts that still exist can be verified. Most orca workspace `cwd` values are gone, so a mismatch visible only there is not counted.
 - A Lesson whose Sessions were all in deleted checkouts cannot be verified and is never moved.
 
@@ -50,6 +51,7 @@ Finding, not a shipped lever. The loss exists and is repairable with a verified 
 ```sh
 git checkout <this branch>
 npm ci
+mkdir -p tmp/exp597
 node -e 'const {DatabaseSync}=require("node:sqlite");new DatabaseSync("<live>.sqlite",{readOnly:true}).exec("VACUUM INTO \x27tmp/exp597/store.sqlite\x27")'
 npm run eval:lesson-identity -- --store tmp/exp597/store.sqlite
 ```

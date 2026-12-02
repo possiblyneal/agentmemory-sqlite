@@ -359,7 +359,7 @@ Measures whether commit, PR and issue text adds Recall value. `npm run eval:exte
 
 ### Lesson project identity (#597)
 
-`npm run eval:lesson-identity -- --store <copy of the store> [--names <project-names.json>]` finds Lessons filed under a project name whose Sessions' live checkouts resolve to a suffixed sibling (`<name>-<6 hex>` equal to the `sha1` of the checkout's `origin`, with the bare name claimed by another origin), moves them in memory only, and compares `mem::lesson-recall` before and after, with same-name and other-project leak controls. Copy the live store first (`VACUUM INTO` over a read-only connection); the runner never writes it. Rows land in `tmp/`.
+`npm run eval:lesson-identity -- --store <copy of the store> [--names <project-names.json>]` uses surviving Session checkouts to infer where Lessons filed under a bare project name belong. The checkouts must share an origin that hashes to the suffixed sibling (`<name>-<6 hex>`), and another origin must have claimed the bare name. The runner moves the Lessons in memory and compares `mem::lesson-recall` before and after using each Lesson's context or, if blank, its content. It counts moved hits in same-name controls and checks whether each queried Lesson appears in other projects after the move. Copy the live store first with `VACUUM INTO` over a read-only connection. The runner opens the copy read-only and reports a fresh `tmp/lesson-identity-*/result.json` path when it finds a move.
 
 ### Resume probe (#587)
 

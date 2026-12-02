@@ -6,13 +6,13 @@
 //
 //   npx tsx eval/runner/lesson-project-identity.ts --store tmp/exp597/store.sqlite [--names ~/.agentmemory/project-names.json]
 //
-// Raw rows stay in tmp/; stdout and `tmp/exp597/result.json` carry aggregates and ids.
+// Stdout reports aggregates and the path to the detailed report under tmp/.
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { registerLessonsFunctions, resetLessonIndex } from "../../src/functions/lessons.js";
 import { KV } from "../../src/state/schema.js";
@@ -113,7 +113,11 @@ async function main(): Promise<void> {
   const treated = live.map((l) => (moved.has(l.id) ? { ...l, project: moved.get(l.id) } : l));
   const targets = new Set(moves.map((m) => m.to));
   const sources = new Set(moves.map((m) => m.from));
-  const queries = live.filter((l) => moved.has(l.id)).map((l) => ({ id: l.id, to: moved.get(l.id)!, from: l.project!, query: l.context }));
+  const queries = live.filter((l) => moved.has(l.id)).map((l) => ({
+    id: l.id,
+    to: moved.get(l.id)!,
+    query: l.context?.trim() || l.content,
+  }));
   const otherProjects = [...new Set(live.map((l) => l.project).filter((p): p is string => !!p))].filter((p) => !targets.has(p));
   const controls = [...sessionProjects].filter((p): p is string => !!p && !targets.has(p) && [...sources].some((s) => p === s || p.startsWith(`${s}-`)));
 
@@ -134,7 +138,7 @@ async function main(): Promise<void> {
   }
   const reached = (key: "rankBefore" | "rankAfter") => rows.filter((r) => r[key] !== null).length;
   const sum = (f: (r: (typeof rows)[number]) => number) => rows.reduce((a, r) => a + f(r), 0);
-  const chars = live.filter((l) => moved.has(l.id)).reduce((a, l) => a + l.content.length + l.context.length, 0);
+  const chars = live.filter((l) => moved.has(l.id)).reduce((a, l) => a + l.content.length + (l.context?.length ?? 0), 0);
   const summary = {
     queries: rows.length,
     inTop10Before: reached("rankBefore"),
@@ -149,9 +153,10 @@ async function main(): Promise<void> {
     movedContentAndContextChars: chars,
   };
   console.log(JSON.stringify(summary, null, 2));
-  const out = resolve(dirname(resolve(arg("--store"))), "result.json");
-  mkdirSync(dirname(out), { recursive: true });
+  mkdirSync(resolve("tmp"), { recursive: true });
+  const out = resolve(mkdtempSync(resolve("tmp/lesson-identity-")), "result.json");
   writeJsonAtomic(out, { moves, summary, rows });
+  console.log(`Report: ${out}`);
 }
 
 if (process.argv[1] && import.meta.url === new URL(`file://${resolve(process.argv[1])}`).href) {
