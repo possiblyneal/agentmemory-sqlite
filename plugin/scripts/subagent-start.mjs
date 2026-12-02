@@ -48,7 +48,7 @@ function loadEnvFile() {
 	};
 	return vars;
 }
-const NOT_HYDRATED = new Set(["CLAUDE_CONFIG_DIR"]);
+const NOT_HYDRATED = new Set(["CLAUDE_CONFIG_DIR", "CODEX_HOME"]);
 const hydratedKeys = /* @__PURE__ */ new Set();
 function hydrateEnvFromFile(isUnset) {
 	for (const [key, value] of Object.entries(loadEnvFile())) {

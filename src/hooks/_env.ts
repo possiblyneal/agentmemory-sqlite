@@ -59,9 +59,8 @@ export function __resetEnvFileCache(): void {
   envFileCache = undefined;
 }
 
-// Claude Code reads CLAUDE_CONFIG_DIR only from its own process environment, so
-// a copy from the env file would point agentmemory at a config it never reads.
-const NOT_HYDRATED = new Set(["CLAUDE_CONFIG_DIR"]);
+// Host config paths must match what the host sees in its process environment.
+const NOT_HYDRATED = new Set(["CLAUDE_CONFIG_DIR", "CODEX_HOME"]);
 
 // Keys whose process.env value came from the env file, not from the shell
 // that launched this process. The eval sandbox forwards shell settings only.

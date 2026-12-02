@@ -27,10 +27,14 @@ Restart the session, then confirm Claude Code lists agentmemory's tools under `/
    `npm ci`, `npm run build`, and `npm link` in the checkout.
 2. Run `agentmemory connect codex` to register MCP and the lifecycle hooks.
    The hooks use the built scripts in that checkout. Re-run connect if the checkout moves.
-3. Open a new Codex session and review the agentmemory hooks in `/hooks`.
+3. Run `agentmemory` if the daemon is down. For a custom daemon or tool set,
+   put `AGENTMEMORY_URL`, `AGENTMEMORY_SECRET`, and `AGENTMEMORY_TOOLS` as
+   needed in `~/.agentmemory/.env` so both the hooks and MCP shim can read them.
+   Codex filters the environment it passes to MCP servers.
+4. Open a new Codex session and review the agentmemory hooks in `/hooks`.
    Capture runs after you trust the hooks. Set `AGENTMEMORY_INJECT_CONTEXT=true`
-   in agentmemory configuration for recall at session start, after compaction,
-   and on prompt submit. Confirm the MCP tools in `/mcp`.
+   in `~/.agentmemory/.env` for recall at session start, after compaction, and
+   on prompt submit. Confirm the MCP tools in `/mcp`.
 
 ## See also
 
