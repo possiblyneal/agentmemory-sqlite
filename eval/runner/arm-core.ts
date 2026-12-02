@@ -7,6 +7,8 @@ export interface ArmArgs {
   ref: string;
   label: string;
   replayArgs: string[];
+  archive?: string;
+  captureStartup?: boolean;
 }
 
 // The arm owns where each pass writes and which pass it is.
@@ -15,14 +17,19 @@ const OWNED_FLAGS = ["--out", "--save-checkpoints", "--from-checkpoints", "--res
 export function parseArmArgs(argv: string[]): ArmArgs {
   let ref: string | undefined;
   let label: string | undefined;
+  let archive: string | undefined;
+  let captureStartup = false;
   const replayArgs: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const name = arg.split("=")[0];
-    if (name === "--ref" || name === "--label") {
+    if (name === "--capture-startup" && arg === name) {
+      captureStartup = true;
+    } else if (name === "--ref" || name === "--label" || name === "--archive") {
       const value = arg.includes("=") ? arg.slice(name.length + 1) : argv[++i];
       if (name === "--ref") ref = value;
-      else label = value;
+      else if (name === "--label") label = value;
+      else archive = value;
     } else if (OWNED_FLAGS.includes(name)) {
       throw new Error(`${name} is set by eval:arm; drop it`);
     } else {
@@ -32,7 +39,14 @@ export function parseArmArgs(argv: string[]): ArmArgs {
   if (!ref) throw new Error("--ref <git ref> is required");
   if (!label) throw new Error("--label <name> is required");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(label)) throw new Error(`label ${label} must be a plain directory name`);
-  return { ref, label, replayArgs };
+  if (argv.some((arg) => arg.split("=")[0] === "--archive") && !archive) {
+    throw new Error("--archive needs a completed checkpoint directory");
+  }
+  if (captureStartup && (!archive || !replayArgs.includes("--startup-only"))) {
+    throw new Error("--capture-startup needs --archive and --startup-only");
+  }
+  if (archive && !replayArgs.includes("--startup-only")) throw new Error("--archive needs --startup-only");
+  return { ref, label, replayArgs, ...(archive && { archive }), ...(captureStartup && { captureStartup }) };
 }
 
 // The probe reads stores the save pass already compressed, summarized and derived.

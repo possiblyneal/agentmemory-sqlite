@@ -13,6 +13,14 @@ const GRAPH_KEYS = [
 const KEYS = ["AGENTMEMORY_INJECT_CONTEXT", "AGENTMEMORY_LOCAL_EMBEDDING_MODEL", "AGENTMEMORY_LOCAL_EMBEDDING_DIMENSIONS", ...GRAPH_KEYS];
 
 describe("sandboxEnv", () => {
+  it("keeps provider environment out of an archived startup sandbox", () => {
+    const env = sandboxEnv("/h", "/s.sqlite", "/m", "local", true, true, true, true);
+    expect(env).toMatchObject({ AGENTMEMORY_PROMPT_RERANK: "off", RERANK_ENABLED: "false", AGENTMEMORY_INJECT_CONTEXT: "true" });
+    expect(env).not.toHaveProperty("EMBEDDING_PROVIDER");
+    expect(env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(env).not.toHaveProperty("AGENTMEMORY_PROMPT_RERANK_URL");
+  });
+
   const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
   afterEach(() => {
     for (const k of KEYS) {
