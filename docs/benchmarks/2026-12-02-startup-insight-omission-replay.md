@@ -73,8 +73,10 @@ transcripts, decision key, and exact judgment cache together.
 
 Run each ref with `npm run eval:arm -- --ref <ref> --label <arm>
 --archive <checkpoint-dir> --startup-only --cached-decisions
---key <shared-key>`. Supply the same frozen corpus and replay split
-to both arms and use separate instances for concurrent probes.
+--key <absolute-shared-key> --projects=<archive-projects>`. Supply the
+same replay split and frozen corpus to both arms, with an absolute
+`--root` for an archive outside the default transcript root. Use
+separate instances for concurrent probes.
 Use `npm run eval:compare -- <control> <treatment>` for the pairing
 and `npm run eval:gate` on each build. The startup capture mode can
 render the texts before the judge cache is ready. The verdict cache

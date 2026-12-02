@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readStartupArchive, startupInputFingerprint } from "../eval/runner/startup-archive.js";
@@ -54,5 +55,21 @@ describe("startup archives", () => {
       write(name, "fixture");
       expect(await digest()).toBe(frozen);
     }
+  });
+
+  it("refuses a startup comparison missing a checkpoint with no decisions", () => {
+    const { dir, write } = fixture();
+    write("summary.json", {
+      run: { checkpoints: dir, startupCohortSha256: "a".repeat(64), options: { startupOnly: true, decisionKey: true } },
+      summary: { sessions: 1, failedProbes: 0, decisionRecall: { items: 0, unreachable: 0, sessionStart: { n: 0, hit: 0 } } },
+    });
+    const scores = join(dir, "scores.ndjson");
+    const compare = () => spawnSync(process.execPath, ["--import", "tsx", "eval/runner/compare.ts", dir, dir], { encoding: "utf8" });
+    writeFileSync(scores, '{"sessionId":"target","decisions":[]}\n');
+    expect(compare().status).toBe(0);
+    writeFileSync(scores, "");
+    const partial = compare();
+    expect(partial.status).toBe(1);
+    expect(partial.stderr).toContain("startup scores must cover every checkpoint Session exactly once");
   });
 });

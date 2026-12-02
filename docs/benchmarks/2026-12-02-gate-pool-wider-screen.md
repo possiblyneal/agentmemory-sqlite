@@ -3,8 +3,8 @@
 This development screen tested whether the archive could support a
 capture-versus-Recall comparison for [#604](https://github.com/possiblyneal/agentmemory-sqlite/issues/604).
 It produced 10 repeat turns with verified source chronology for a
-synthetic replay. The two saved checkpoint sets contained none of the
-10 target Sessions. The historical capture-versus-Recall question
+synthetic replay. Neither saved checkpoint set contained any of the
+nine target Sessions. The historical capture-versus-Recall question
 remains inconclusive.
 
 ## Cohort

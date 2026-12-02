@@ -43,7 +43,14 @@ function loadRun(arg: string): LoadedRun {
     const runJson = [join(summary.run.checkpoints, "run.json"), join(dir, "..", "save", "checkpoints", "run.json")].find((f) => existsSync(f));
     if (!runJson) throw new Error(`${arg}: cannot read the save pass's run.json under ${summary.run.checkpoints}, so its failed summarize calls are unknown`);
     saved = JSON.parse(readFileSync(runJson, "utf8")) as Summary["run"];
-    if (summary.run.options?.startupOnly) readStartupArchive(dirname(runJson));
+    if (summary.run.options?.startupOnly) {
+      const { checkpoints } = readStartupArchive(dirname(runJson));
+      const scored = new Set(rows.map((row) => row.sessionId));
+      if (summary.summary.sessions !== rows.length || rows.length !== checkpoints.length
+        || scored.size !== rows.length || !checkpoints.every((checkpoint) => scored.has(checkpoint.sessionId))) {
+        throw new Error(`${arg}: startup scores must cover every checkpoint Session exactly once`);
+      }
+    }
   }
   const failedSummarizeCalls = summary.run.llm?.failedSummarizeCalls ?? saved?.llm?.failedSummarizeCalls;
   return { label: arg, rows, summary, failedSummarizeCalls };

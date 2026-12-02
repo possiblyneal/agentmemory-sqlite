@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, relative, resolve } from "node:path";
@@ -936,6 +936,7 @@ async function main(): Promise<void> {
     if (resume) {
       if (JSON.parse(readFileSync(inputs, "utf8")) !== fingerprint) throw new Error("startup replay inputs changed since the first probe");
     } else writeJsonAtomic(inputs, fingerprint);
+    rmSync(join(opts.out, "summary.json"), { force: true });
     startup = {
       archive,
       digest,
