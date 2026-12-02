@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, readdirSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAllTools, ESSENTIAL_TOOLS } from "../../src/mcp/tools-registry.js";
-import { CONNECT_ALIAS, CONNECT_FLAGS, CONNECT_USAGE } from "../../src/cli/connect/index.js";
+import { CODEX_HOST, CONNECT_ALIAS, CONNECT_FLAGS, CONNECT_USAGE } from "../../src/cli/connect/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
@@ -139,7 +139,7 @@ function env(): string {
 
 function agents(): string {
   const lines = [
-    `\`${CONNECT_USAGE}\` wires agentmemory's MCP server into Claude Code (\`~/.claude.json\`, or \`$CLAUDE_CONFIG_DIR/.claude.json\` when that is set). \`agentmemory connect ${CONNECT_ALIAS}\` is accepted as an alias. Any other flag or argument exits 1.`,
+    `\`${CONNECT_USAGE}\` defaults to Claude Code MCP setup (\`~/.claude.json\`, or \`$CLAUDE_CONFIG_DIR/.claude.json\` when set). \`agentmemory connect ${CONNECT_ALIAS}\` is an alias. \`agentmemory connect ${CODEX_HOST}\` configures MCP and lifecycle hooks for Codex CLI on Linux.`,
     "",
     "| Flag | Effect |",
     "| --- | --- |",

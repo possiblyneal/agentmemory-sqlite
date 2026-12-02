@@ -10,6 +10,7 @@ import {
   runConnect,
 } from "../src/cli/connect/index.js";
 import type { installClaudeCode } from "../src/cli/connect/claude-code.js";
+import { mergeCodexHooks } from "../src/cli/connect/codex.js";
 
 describe("agentmemory connect — argument parsing", () => {
   it("defaults to a real, non-forced write", () => {
@@ -29,14 +30,16 @@ describe("agentmemory connect — argument parsing", () => {
     expect(() => parseConnectArgs([flag])).toThrow(`Unknown flag: ${flag}`);
   });
 
-  it("rejects any other agent name and names Claude Code as the only host", () => {
-    expect(() => parseConnectArgs(["cursor"])).toThrow(
-      "Unknown agent: cursor. Claude Code is the only supported host.",
-    );
+  it("accepts Codex and rejects conflicting hosts", () => {
+    expect(parseConnectArgs(["Codex", "--dry-run"])).toEqual({
+      host: "codex", dryRun: true, force: false,
+    });
+    expect(() => parseConnectArgs(["claude-code", "codex"])).toThrow("Select one host");
+    expect(() => parseConnectArgs(["cursor"])).toThrow("Unknown agent: cursor.");
   });
 
   it("documents both flags in the usage line", () => {
-    expect(CONNECT_USAGE).toBe("agentmemory connect [--dry-run] [--force]");
+    expect(CONNECT_USAGE).toBe("agentmemory connect [claude-code|codex] [--dry-run] [--force]");
   });
 
   it("exits 1 on an unknown flag without touching ~/.claude.json", async () => {
@@ -48,6 +51,40 @@ describe("agentmemory connect — argument parsing", () => {
     } finally {
       exit.mockRestore();
     }
+  });
+});
+
+describe("Codex lifecycle hook configuration", () => {
+  const scriptsDir = fileURLToPath(new URL("../plugin/scripts/", import.meta.url));
+
+  it("retains other hooks and adds each agentmemory hook once across setup retries", () => {
+    const existing = {
+      description: "My hooks",
+      hooks: {
+        SessionStart: [{ matcher: "startup", hooks: [{ type: "command", command: "custom-start" }] }],
+        PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "custom-tool" }] }],
+      },
+    };
+    const merged = mergeCodexHooks(existing, scriptsDir);
+    expect(merged.description).toBe(existing.description);
+    expect(merged.hooks?.PreToolUse).toEqual(existing.hooks.PreToolUse);
+    expect(merged.hooks?.SessionStart[0]).toEqual(existing.hooks.SessionStart[0]);
+    const commands = Object.fromEntries(
+      Object.entries(merged.hooks ?? {}).filter(([event]) => event !== "PreToolUse")
+        .map(([event, groups]) => [event, groups.at(-1)?.hooks[0].command]),
+    );
+    expect(commands).toEqual({
+      SessionStart: expect.stringContaining("/session-start.mjs' --agentmemory-codex"),
+      UserPromptSubmit: expect.stringContaining("/prompt-submit.mjs' --agentmemory-codex"),
+      PostToolUse: expect.stringContaining("/post-tool-use.mjs' --agentmemory-codex"),
+      Stop: expect.stringContaining("/stop.mjs' --agentmemory-codex"),
+    });
+    expect(mergeCodexHooks(merged, scriptsDir)).toEqual(merged);
+  });
+
+  it("rejects invalid hook groups before wiring the host", () => {
+    expect(() => mergeCodexHooks({ hooks: { Stop: [{ hooks: [null] }] } }, scriptsDir))
+      .toThrow("invalid Stop hook groups");
   });
 });
 

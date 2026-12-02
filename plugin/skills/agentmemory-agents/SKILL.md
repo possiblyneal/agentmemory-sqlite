@@ -1,10 +1,10 @@
 ---
 name: agentmemory-agents
-description: How agentmemory wires into Claude Code, the only supported host agent, through the marketplace plugin or the connect command. Use when installing agentmemory, when asked which agents are supported, or when the MCP server is missing from Claude Code.
+description: Set up agentmemory for Claude Code or Codex CLI on Linux. Use when connecting either host, checking supported agents, or troubleshooting missing MCP tools or hooks.
 user-invocable: false
 ---
 
-Claude Code is the only supported host. The marketplace plugin is the full install: it registers the MCP server, the lifecycle hooks, and the skills in one step.
+The Claude Code marketplace plugin registers the MCP server, lifecycle hooks, and skills.
 
 ## Quick start
 
@@ -17,14 +17,20 @@ Restart the session, then confirm Claude Code lists agentmemory's tools under `/
 
 ## Workflow
 
-1. Prefer the plugin. It is the only path that installs the hooks, so it is the only path that captures memory automatically.
+1. Use the plugin for automatic capture in Claude Code.
 2. Without the plugin, `agentmemory connect` merges the MCP server into `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json` when that is set), backs the file up first and preserves any existing servers. It wires tools only: no hooks, no skills. `--dry-run` previews the change and `--force` rewrites an existing entry.
 3. Verify: with a server running, Claude Code shows the full tool set. Only 7 tools means `agentmemory mcp` could not reach a server (see ../_shared/TROUBLESHOOTING.md).
 
-## Notes
+## Codex CLI on Linux
 
-- Other agents are not supported. `connect` rejects any agent name other than `claude-code`, and the plugin ships no hook manifest for them.
-- Windows: use WSL2. Native Windows runs the server but `connect` is not supported there.
+1. Install agentmemory by cloning `possiblyneal/agentmemory-sqlite` and running
+   `npm ci`, `npm run build`, and `npm link` in the checkout.
+2. Run `agentmemory connect codex` to register MCP and the lifecycle hooks.
+   The hooks use the built scripts in that checkout. Re-run connect if the checkout moves.
+3. Open a new Codex session and review the agentmemory hooks in `/hooks`.
+   Capture runs after you trust the hooks. Set `AGENTMEMORY_INJECT_CONTEXT=true`
+   in agentmemory configuration for recall at session start, after compaction,
+   and on prompt submit. Confirm the MCP tools in `/mcp`.
 
 ## See also
 
