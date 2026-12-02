@@ -666,11 +666,13 @@ LLM-bound Observation takes `llm-batch` (`src/functions/compress-batch.ts`):
 - the limits are constants, not env knobs; change them only with a measured reason
 
 With auto-compress on, the daemon retries parked compressions itself: `createRecompressSweep()`
-(`src/functions/recompress-orphans.ts`) runs `mem::recompress-orphans` hourly at its default
-limit of 50, logging, never throwing, on failure, so a backlog left by a provider outage drains
+(`src/functions/recompress-orphans.ts`) runs `mem::recompress-orphans` hourly with a limit
+of 1,000, logging, never throwing, on failure, so a backlog left by a provider outage drains
 without a REST call. `POST /agentmemory/recompress-orphans` triggers the same function with its
-options (`limit`, `dryRun`, `requeueQuarantined`, `graceBypassBefore`); 10 straight failures with
-no success end a pass early. The function refuses a pass while another runs (`running: true`, 409
+options (`limit`, `dryRun`, `requeueQuarantined`, `graceBypassBefore`), defaulting to 50. Ten
+consecutive failures end a pass early, except when requeueing quarantined entries. The scan
+reads bounded key-ordered pages and yields between them; an entry added behind its cursor waits
+for a later pass. The function refuses a pass while another runs (`running: true`, 409
 over REST; a dry run is never refused), and rechecks each target just before compressing it: one whose
 Observation was evicted or forgotten is skipped and its parked entry dropped, so it is not
 compressed back into existence.

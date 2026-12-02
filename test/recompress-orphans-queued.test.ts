@@ -25,6 +25,12 @@ function mockKV() {
     },
     list: async <T>(s: string): Promise<T[]> =>
       Array.from(store.get(s)?.values() ?? []) as T[],
+    listPage: async <T>(s: string, after: string | undefined, limit: number) =>
+      Array.from(store.get(s)?.entries() ?? [])
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .filter(([key]) => after === undefined || key > after)
+        .slice(0, limit)
+        .map(([key, value]) => ({ key, value: value as T })),
   };
 }
 

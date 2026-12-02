@@ -5,10 +5,24 @@ import type { Session } from "../types.js";
 import { isAutoCompressEnabled } from "../config.js";
 import { logger } from "../logger.js";
 import { QUEUED } from "./compress-batch.js";
+import { yieldToEventLoop } from "../utils/event-loop.js";
 
 const GRACE_MS = 60 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 const DEFAULT_LIMIT = 50;
+const SWEEP_LIMIT = 1000;
+const SCAN_PAGE_SIZE = 128;
+
+async function* scanScope<T>(kv: StateKV, scope: string): AsyncGenerator<T> {
+  let after: string | undefined;
+  for (;;) {
+    const page = await kv.listPage<T>(scope, after, SCAN_PAGE_SIZE);
+    for (const row of page) yield row.value;
+    if (page.length > 0) await yieldToEventLoop();
+    if (page.length < SCAN_PAGE_SIZE) return;
+    after = page[page.length - 1].key;
+  }
+}
 
 type RecompressOptions = {
   limit?: number;
@@ -66,10 +80,10 @@ async function recompressOrphans(sdk: ISdk, kv: StateKV, body: RecompressOptions
   // re-parked, so the pending queue never shrank and always ate the
   // whole budget.)
   let rawOrphans = 0;
-  for (const session of await kv.list<Session>(KV.sessions)) {
+  for await (const session of scanScope<Session>(kv, KV.sessions)) {
     const sid = session?.id;
     if (typeof sid !== "string" || sid.length === 0) continue;
-    for (const o of await kv.list<Record<string, unknown>>(KV.observations(sid))) {
+    for await (const o of scanScope<Record<string, unknown>>(kv, KV.observations(sid))) {
       const oid = o?.["id"];
       if (typeof oid !== "string") continue;
       if (typeof o["narrative"] === "string") continue;
@@ -87,14 +101,14 @@ async function recompressOrphans(sdk: ISdk, kv: StateKV, body: RecompressOptions
   const queued = new Set(targets.map((t) => t.observationId));
   let parked = 0;
   let quarantined = 0;
-  for (const p of await kv.list<{
+  for await (const p of scanScope<{
     observationId?: string;
     sessionId?: string;
     raw?: unknown;
     attempts?: number;
     reason?: string;
     queuedAt?: string;
-  }>(KV.compressPending)) {
+  }>(kv, KV.compressPending)) {
     if (typeof p?.observationId !== "string" || typeof p?.sessionId !== "string") continue;
     if (queued.has(p.observationId)) continue;
     // A batch entry inside the grace is still queued or in flight; past it,
@@ -133,6 +147,7 @@ async function recompressOrphans(sdk: ISdk, kv: StateKV, body: RecompressOptions
 
   let recompressed = 0;
   let stillFailing = 0;
+  let consecutiveFailures = 0;
   for (const t of targets) {
     // A pass can run for many minutes; an Observation evicted since it was
     // picked must not be written back by its compression.
@@ -145,16 +160,22 @@ async function recompressOrphans(sdk: ISdk, kv: StateKV, body: RecompressOptions
         function_id: "mem::compress",
         payload: t,
       })) as { success?: boolean } | null;
-      if (result?.success) recompressed++;
-      else stillFailing++;
+      if (result?.success) {
+        recompressed++;
+        consecutiveFailures = 0;
+      } else {
+        stillFailing++;
+        consecutiveFailures++;
+      }
     } catch {
       stillFailing++;
+      consecutiveFailures++;
     }
     // Bail out rather than grind through hundreds of doomed calls when
     // the provider is clearly still down. Not for requeueQuarantined
     // batches: there every target is a known deterministic failure, so
     // ten straight losses say nothing about the provider.
-    if (!requeueQuarantined && stillFailing >= 10 && recompressed === 0) {
+    if (!requeueQuarantined && consecutiveFailures >= 10) {
       logger.warn("recompress-orphans aborting: provider still failing", {
         attempted: recompressed + stillFailing,
       });
@@ -190,7 +211,7 @@ export function createRecompressSweep(sdk: ISdk): () => Promise<void> {
   return async () => {
     if (!isAutoCompressEnabled()) return;
     try {
-      await sdk.trigger({ function_id: "mem::recompress-orphans", payload: {} });
+      await sdk.trigger({ function_id: "mem::recompress-orphans", payload: { limit: SWEEP_LIMIT } });
     } catch (err) {
       logger.error("Hourly recompress-orphans pass failed", {
         error: err instanceof Error ? err.message : String(err),
