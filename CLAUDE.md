@@ -574,7 +574,7 @@ by CLS and EmbeddingGemma 2 runs q4. The local provider runs inference on a work
 
 The boot vector fill reads the inventory in bounded sequence pages and yields between
 pages and during corpus and orphan scans. Each page closes its SQLite statement before
-yielding; concurrent changes are rechecked before embedding or pruning.
+yielding; concurrent changes are rechecked before committing an embedding or pruning.
 
 A Memory is embedded as one vector per chunk (`memoryChunkJobs()`, `src/state/memory-utils.ts`;
 on unless `AGENTMEMORY_MEMORY_CHUNKING=false`): ~1200-char chunks with 150-char overlap, each
