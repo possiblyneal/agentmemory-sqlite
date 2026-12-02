@@ -30,6 +30,11 @@ function mockKV() {
     delete: async (scope: string, key: string) => {
       store.get(scope)?.delete(key);
     },
+    listInsertionPage: async <T>(scope: string, after: number, through: number | undefined, limit: number) => {
+      const rows = [...(store.get(scope)?.values() ?? [])].map((value, i) => ({ seq: i + 1, value: value as T }));
+      const end = through ?? rows.length;
+      return { through: end, rows: rows.filter((row) => row.seq > after && row.seq <= end).slice(0, limit) };
+    },
     list: async <T>(scope: string): Promise<T[]> => {
       const m = store.get(scope);
       return m ? (Array.from(m.values()) as T[]) : [];
@@ -310,6 +315,54 @@ describe("mem::compress-enqueue batching", () => {
 });
 
 describe("mem::compress-resume", () => {
+  it("does not recompress an item completed live after the scan read it", async () => {
+    const kv = mockKV();
+    const sdk = mockSdk();
+    const observation = raw(1);
+    await observe(kv, observation);
+    let release!: () => void;
+    let scanned!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const pageRead = new Promise<void>((resolve) => { scanned = resolve; });
+    const listPage = kv.listInsertionPage;
+    kv.listInsertionPage = async (...args) => {
+      const page = await listPage(...args);
+      scanned();
+      await blocked;
+      return page;
+    };
+    const provider = { compress: vi.fn(async () => fields("Live")) };
+    registerCompressFunction(sdk as never, kv as never, provider as never);
+    registerCompressBatchFunction(sdk as never, kv as never, provider as never);
+    const resume = sdk.trigger({ function_id: "mem::compress-resume", payload: {} });
+    await pageRead;
+    await sdk.trigger({ function_id: "mem::compress-enqueue", payload: {
+      observationId: observation.id, sessionId: observation.sessionId, raw: observation,
+    } });
+    await sdk.trigger({ function_id: "mem::compress-flush", payload: { sessionId: SESSION } });
+    release();
+    await resume;
+    expect(provider.compress).toHaveBeenCalledTimes(1);
+    expect(await kv.get("mem:compress-pending", observation.id)).toBeNull();
+  });
+
+  it("resumes in insertion order and keeps batches across page boundaries", async () => {
+    const kv = mockKV();
+    const sdk = mockSdk();
+    const batches: string[][] = [];
+    const provider = { compress: vi.fn(async (_s: string, prompt: string) => {
+      const ids = idsIn(prompt);
+      batches.push(ids);
+      return ids.map((id) => block(id, "Resumed")).join("\n");
+    }) };
+    for (let i = 130; i > 0; i--) await observe(kv, raw(i));
+    registerCompressFunction(sdk as never, kv as never, provider as never);
+    registerCompressBatchFunction(sdk as never, kv as never, provider as never);
+    expect(await sdk.trigger({ function_id: "mem::compress-resume", payload: {} })).toEqual({ resumed: 130 });
+    expect(batches.flat()).toEqual(Array.from({ length: 130 }, (_, i) => `obs_${130 - i}`));
+    expect(batches.map((batch) => batch.length)).toEqual([...Array(21).fill(6), 4]);
+  });
+
   it("re-queues what a restart left waiting and leaves failed entries alone", async () => {
     const kv = mockKV();
     for (const n of [1, 2]) await observe(kv, raw(n));

@@ -382,4 +382,21 @@ describe("mem::index-fill-missing", () => {
     const r = await running;
     expect(r).toMatchObject({ expected: 2001, missing: 2001, embedded: 2001, aborted: false });
   });
+
+  it("yields while loading vectors without leaving a SQLite cursor open", async () => {
+    const insert = state.db.prepare("INSERT INTO vectors (id, session_id, dims, embedding, input_hash, hash_state) VALUES (?, ?, 2, ?, '', 'legacy')");
+    state.transaction(() => {
+      for (let i = 0; i < 1100; i++) {
+        const id = `mem_vector_${i}`;
+        state.set(KV.memories, id, memory(id, `memory ${i}`));
+        insert.run(id, "", Buffer.alloc(8));
+      }
+    });
+    let finished = false;
+    const result = createIndexFill(state, vectors, vi).run().finally(() => { finished = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(finished).toBe(false);
+    expect(() => state.db.exec("VACUUM")).not.toThrow();
+    expect(await result).toMatchObject({ expected: 1100, present: 1100, missing: 0 });
+  });
 });

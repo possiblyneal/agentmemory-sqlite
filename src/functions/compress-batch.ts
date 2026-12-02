@@ -17,6 +17,7 @@ import {
 } from "./compress.js";
 import type { MetricsStore } from "../eval/metrics-store.js";
 import { logger } from "../logger.js";
+import { yieldToEventLoop } from "../utils/event-loop.js";
 
 // A reply runs ~300-500 tokens per Observation, so six stay inside the 4096
 // MAX_TOKENS default and a reply is not cut short.
@@ -63,6 +64,9 @@ export function registerCompressBatchFunction(
   metricsStore?: MetricsStore,
 ): void {
   const queues = new Map<string, SessionQueue>();
+  const inFlight = new Set<string>();
+  const activeResumes = new Set<Set<string>>();
+  const jobKey = (job: CompressionJob) => JSON.stringify([job.sessionId, job.observationId]);
 
   const compressOne = (job: CompressionJob) =>
     sdk.trigger({
@@ -145,18 +149,20 @@ export function registerCompressBatchFunction(
         sessionId,
         error: err instanceof Error ? err.message : String(err),
       });
+    }).finally(() => {
+      for (const job of queue.jobs) inFlight.delete(jobKey(job));
     });
   };
 
   // Returns the flush it started, if any, so a caller can await the batch.
   const enqueue = (job: CompressionJob): Promise<void> => {
-    // Resume can list an Observation that observe already queued live.
-    if (queues.get(job.sessionId)?.jobs.some((j) => j.observationId === job.observationId)) {
-      return Promise.resolve();
-    }
+    const key = jobKey(job);
+    for (const seen of activeResumes) seen.add(key);
+    if (inFlight.has(key)) return Promise.resolve();
     const promptChars = buildCompressionPrompt(compressionPromptArgs(job.raw)).length;
+    inFlight.add(key);
     if (promptChars > BATCH_MAX_CHARS) {
-      return compressOne(job).then(() => undefined);
+      return compressOne(job).then(() => undefined).finally(() => inFlight.delete(key));
     }
     const flushes: Promise<void>[] = [];
     const current = queues.get(job.sessionId);
@@ -190,16 +196,48 @@ export function registerCompressBatchFunction(
   // Re-queues what a restart left waiting. Failed entries stay with
   // api::recompress-orphans, as they do on the single path.
   sdk.registerFunction("mem::compress-resume", async () => {
-    const parked = await kv.list<{ reason?: string; observationId?: string; sessionId?: string; raw?: RawObservation }>(
-      KV.compressPending,
-    );
-    const waiting = parked.filter(
-      (p): p is CompressionJob & { reason: string } =>
-        p.reason === QUEUED && typeof p.observationId === "string" && typeof p.sessionId === "string" && !!p.raw,
-    );
-    const sessions = new Set(waiting.map((p) => p.sessionId));
-    await Promise.all(waiting.map((p) => enqueue(p)));
-    await Promise.all([...sessions].map((s) => flush(s)));
-    return { resumed: waiting.length };
+    const seen = new Set(inFlight);
+    activeResumes.add(seen);
+    try {
+      const waiting: CompressionJob[] = [];
+      let after = 0;
+      let through: number | undefined;
+      for (;;) {
+        const page = await kv.listInsertionPage<{ reason?: string; observationId?: string; sessionId?: string; raw?: RawObservation }>(
+          KV.compressPending, after, through, 128,
+        );
+        through = page.through;
+        for (const { value: p } of page.rows) {
+          if (p.reason === QUEUED && typeof p.observationId === "string" && typeof p.sessionId === "string" && p.raw) {
+            waiting.push({ observationId: p.observationId, sessionId: p.sessionId, raw: p.raw });
+          }
+        }
+        if (page.rows.length < 128) break;
+        after = page.rows[page.rows.length - 1].seq;
+        await yieldToEventLoop();
+      }
+      const sessions = new Set<string>();
+      const started: Promise<void>[] = [];
+      for (let i = 0; i < waiting.length; i++) {
+        const job = waiting[i];
+        sessions.add(job.sessionId);
+        if (!seen.has(jobKey(job))) {
+          const pending = enqueue(job);
+          void pending.catch(() => {});
+          started.push(pending);
+        }
+        if ((i + 1) % 128 === 0) await yieldToEventLoop();
+      }
+      await Promise.all(started);
+      const flushing: Promise<void>[] = [];
+      for (const session of sessions) {
+        flushing.push(flush(session));
+        if (flushing.length % 128 === 0) await yieldToEventLoop();
+      }
+      await Promise.all(flushing);
+      return { resumed: waiting.length };
+    } finally {
+      activeResumes.delete(seen);
+    }
   });
 }

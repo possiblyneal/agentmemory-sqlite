@@ -307,6 +307,17 @@ export class SqliteState {
     return rows.map((r) => JSON.parse(r.value));
   }
 
+  listInsertionPage(scope: string, after: number, through: number | undefined, limit: number): {
+    through: number; rows: Array<{ seq: number; value: unknown }>;
+  } {
+    const end = through ?? (this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM kv WHERE scope = ?")
+      .get(scope) as { seq: number }).seq;
+    const rows = this.db.prepare(
+      "SELECT seq, value FROM kv WHERE scope = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+    ).all(scope, after, end, limit) as Array<{ seq: number; value: string }>;
+    return { through: end, rows: rows.map((row) => ({ seq: row.seq, value: JSON.parse(row.value) })) };
+  }
+
   listPage(scope: string, after: string | undefined, limit: number): Array<{ key: string; value: unknown }> {
     const rows = (after === undefined
       ? this.db.prepare("SELECT CAST(key AS BLOB) AS key, value FROM kv WHERE scope = ? ORDER BY kv.key LIMIT ?")
@@ -641,6 +652,7 @@ export function stateFunctions(
     "state::delete": async (p) => cooperate(store.delete(p.scope, p.key)),
     "state::list": async (p) => cooperate(store.list(p.scope)),
     "state::list-page": async (p) => cooperate(store.listPage(p.scope, p.after, p.limit)),
+    "state::list-insertion-page": async (p) => cooperate(store.listInsertionPage(p.scope, p.after, p.through, p.limit)),
     "state::count": async (p) => cooperate(store.count(p.scope)),
     "state::bytes": async (p) => cooperate(store.bytes(p.scope)),
     "state::list-newest": async (p) => cooperate(store.listNewest(p.scope, p.opts)),
