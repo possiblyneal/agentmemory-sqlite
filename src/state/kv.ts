@@ -205,6 +205,18 @@ export class StateKV {
     })
   }
 
+  async listInsertionPage<T = unknown>(
+    scope: string,
+    after: number,
+    through: number | undefined,
+    limit: number,
+  ): Promise<{ through: number; rows: Array<{ seq: number; value: T }> }> {
+    return this.sdk.trigger({
+      function_id: 'state::list-insertion-page',
+      payload: { scope, after, through, limit },
+    })
+  }
+
   async listNewest<T = unknown>(
     scope: string,
     opts: { limit: number; operation?: string; from?: string; to?: string },

@@ -110,6 +110,17 @@ describe("inproc state store", () => {
     expect(await ids({ equals: { project: "p1" }, newestBy: "startedAt; DROP TABLE kv", limit: 1 }).catch(() => "rejected")).toBe("rejected");
   });
 
+  it("pages insertion order through a fixed high-water mark despite deletion", async () => {
+    for (const key of ["z", "a", "m", "b"]) store.set("s", key, key);
+    const first = store.listInsertionPage("s", 0, undefined, 2);
+    expect(first.rows.map((row) => row.value)).toEqual(["z", "a"]);
+    store.delete("s", "a");
+    store.set("s", "new", "new");
+    const second = store.listInsertionPage("s", first.rows[1].seq, first.through, 2);
+    expect(second.rows.map((row) => row.value)).toEqual(["m", "b"]);
+    expect(store.listInsertionPage("s", second.rows[1].seq, first.through, 2).rows).toEqual([]);
+  });
+
   it("pages a scope in key order after a cursor", async () => {
     const fns = stateFunctions(store);
     for (const key of ["c", "a", "b", "d"]) {

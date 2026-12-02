@@ -45,6 +45,8 @@ export type FillReport = {
 };
 
 const BATCH = 32;
+const SCAN_PAGE = 512;
+const YIELD_INTERVAL_MS = 10;
 // Whole-batch failures in a row before the pass gives up for this run. A
 // provider outage would otherwise produce one warning per batch across the
 // entire backlog; the next hourly run picks up where this one stopped.
@@ -109,14 +111,23 @@ export function createIndexFill(
     };
 
     const rows = new Map<string, { sessionId: string; inputHash: string; hashState: string }>();
-    for (const r of state.db
-      .prepare("SELECT id, session_id, input_hash, hash_state FROM vectors")
-      .iterate() as Iterable<{ id: string; session_id: string; input_hash: string; hash_state: string }>) {
-      rows.set(r.id, { sessionId: r.session_id, inputHash: r.input_hash, hashState: r.hash_state });
+    const firstPage = state.db.prepare("SELECT seq, id, session_id, input_hash, hash_state FROM vectors ORDER BY seq LIMIT ?");
+    const nextPage = state.db.prepare("SELECT seq, id, session_id, input_hash, hash_state FROM vectors WHERE seq > ? ORDER BY seq LIMIT ?");
+    type VectorRow = { seq: number; id: string; session_id: string; input_hash: string; hash_state: string };
+    let page = firstPage.all(SCAN_PAGE) as VectorRow[];
+    while (page.length) {
+      for (const r of page) {
+        rows.set(r.id, { sessionId: r.session_id, inputHash: r.input_hash, hashState: r.hash_state });
+      }
+      if (page.length < SCAN_PAGE) break;
+      const cursor = page[page.length - 1].seq;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      page = nextPage.all(cursor, SCAN_PAGE) as VectorRow[];
     }
 
     const expectedIds = new Set<string>();
     const missing: EmbedJob[] = [];
+    let lastYield = performance.now();
     let n = 0;
     for (const item of enumerateIndexCorpus(state.db)) {
       for (const job of item.jobs) {
@@ -129,7 +140,10 @@ export function createIndexFill(
           missing.push(job);
         }
       }
-      if (++n % 2000 === 0) await new Promise((r) => setImmediate(r));
+      if (++n % 256 === 0 && performance.now() - lastYield >= YIELD_INTERVAL_MS) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        lastYield = performance.now();
+      }
     }
     report.missing = missing.length;
 
@@ -168,15 +182,22 @@ export function createIndexFill(
     const embedderDown = report.aborted || (missing.length > 0 && report.embedded === 0);
     if (!embedderDown) {
       const liveRow = state.db.prepare("SELECT session_id FROM vectors WHERE id = ?");
+      n = 0;
+      lastYield = performance.now();
       for (const id of rows.keys()) {
-        if (expectedIds.has(id)) continue;
-        const removed = state.transaction(() => {
-          const live = liveRow.get(id) as { session_id: string } | undefined;
-          if (!live || claimedNow(state, live.session_id, id)) return false;
-          index.remove(id, true);
-          return true;
-        });
-        if (removed) report.pruned++;
+        if (!expectedIds.has(id)) {
+          const removed = state.transaction(() => {
+            const live = liveRow.get(id) as { session_id: string } | undefined;
+            if (!live || claimedNow(state, live.session_id, id)) return false;
+            index.remove(id, true);
+            return true;
+          });
+          if (removed) report.pruned++;
+        }
+        if (++n % 256 === 0 && performance.now() - lastYield >= YIELD_INTERVAL_MS) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          lastYield = performance.now();
+        }
       }
     }
 

@@ -572,6 +572,10 @@ eval labels (`docs/benchmarks/2026-10-20-embeddinggemma-2.md`). A non-empty docu
 part of `vectorSpace` (`withDocumentPrefix()`), so changing one re-embeds. Locally, BGE v1.5 pools
 by CLS and EmbeddingGemma 2 runs q4. The local provider runs inference on a worker thread (`local-worker.ts`, ADR 0002), so it never holds the event loop.
 
+The boot vector fill reads the inventory in bounded sequence pages and yields between
+pages and during corpus and orphan scans. Each page closes its SQLite statement before
+yielding; concurrent changes are rechecked before embedding or pruning.
+
 A Memory is embedded as one vector per chunk (`memoryChunkJobs()`, `src/state/memory-utils.ts`;
 on unless `AGENTMEMORY_MEMORY_CHUNKING=false`): ~1200-char chunks with 150-char overlap, each
 prefixed with the title and concepts, under ids `<memoryId>#<i>` when there is more than one.
@@ -667,7 +671,9 @@ LLM-bound Observation takes `llm-batch` (`src/functions/compress-batch.ts`):
   another's record; a failed call, or a failed write of one record, parks the item as
   `compression_failed` for `api::recompress-orphans`, which leaves a `queued` entry alone for its
   one-hour grace
-- boot re-queues every `queued` entry (`mem::compress-resume`), so a restart loses nothing
+- boot re-queues every `queued` entry (`mem::compress-resume`), scanning in insertion-order
+  pages and yielding during recovery. A job already queued or in flight, or handed to live
+  capture during that scan, is not enqueued twice
 - the limits are constants, not env knobs; change them only with a measured reason
 
 With auto-compress on, the daemon retries parked compressions itself: `createRecompressSweep()`
