@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 
-const STOP_HOOK = join(import.meta.dirname, "..", "plugin", "scripts", "stop.mjs");
+const HOOK_DIR = join(import.meta.dirname, "..", "plugin", "scripts");
 
 interface Seen {
   url: string;
@@ -32,10 +32,10 @@ describe("stop hook — the turn-ending reply", () => {
 
   afterAll(() => new Promise<void>((r) => server.close(() => r())));
 
-  function runStop(stdin: object): Promise<number | null> {
+  function runHook(hook: string, stdin: object): Promise<number | null> {
     seen = [];
     return new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [STOP_HOOK], {
+      const child = spawn(process.execPath, [join(HOOK_DIR, `${hook}.mjs`)], {
         env: { PATH: process.env["PATH"] ?? "", HOME: process.env["HOME"], AGENTMEMORY_URL: url },
         stdio: ["pipe", "ignore", "ignore"],
       });
@@ -46,7 +46,7 @@ describe("stop hook — the turn-ending reply", () => {
   }
 
   it("posts the reply as a stop Observation, its head and tail capped at 4,000 chars, besides ending the turn", async () => {
-    const code = await runStop({
+    const code = await runHook("stop", {
       session_id: "ses_stop",
       cwd: "/tmp/fake-project",
       last_assistant_message: `${"h".repeat(3000)}${"t".repeat(2000)}`,
@@ -64,21 +64,38 @@ describe("stop hook — the turn-ending reply", () => {
   });
 
   it.each(["post-tool-use", "post-tool-failure"])("forwards execution identity from the %s hook", async (hook) => {
-    seen = [];
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(process.execPath, [join(import.meta.dirname, "..", "plugin", "scripts", `${hook}.mjs`)], {
-        env: { PATH: process.env["PATH"] ?? "", HOME: process.env["HOME"], AGENTMEMORY_URL: url },
-        stdio: ["pipe", "ignore", "ignore"],
-      });
-      child.on("error", reject);
-      child.on("close", () => resolve());
-      child.stdin.end(JSON.stringify({ session_id: "s1", tool_name: "Read", tool_input: {}, agent_id: "agent-one", agent_type: "Explore" }));
+    await runHook(hook, {
+      session_id: "s1", tool_name: "Read", tool_input: {}, agent_id: "agent-one", agent_type: "Explore",
     });
     expect(seen[0].body.data).toMatchObject({ agent_id: "agent-one", agent_type: "Explore" });
   });
 
+  it.each([
+    { hookData: { tool_response: "", tool_output: "legacy" }, expected: { tool_output: "" } },
+    { hookData: { tool_output: "legacy" }, expected: { tool_output: "legacy" } },
+    {
+      hookData: { tool_output: { image: "data:image/png;base64,iVBORw0KGgo=" } },
+      expected: {
+        tool_output: { image: "[image data extracted]" },
+        image_data: "data:image/png;base64,iVBORw0KGgo=",
+      },
+    },
+  ])("maps PostToolUse output from $hookData", async ({ hookData, expected }) => {
+    const code = await runHook("post-tool-use", {
+      session_id: "s1", tool_name: "Read", tool_input: {}, ...hookData,
+    });
+    expect(code).toBe(0);
+    expect(seen).toEqual([{
+      url: "/agentmemory/observe",
+      body: expect.objectContaining({
+        hookType: "post_tool_use",
+        data: { tool_name: "Read", tool_input: {}, ...expected },
+      }),
+    }]);
+  });
+
   it("posts no Observation when the turn ended without a reply", async () => {
-    await runStop({ session_id: "ses_stop", cwd: "/tmp/fake-project" });
+    await runHook("stop", { session_id: "ses_stop", cwd: "/tmp/fake-project" });
     expect(seen.map((s) => s.url)).toEqual(["/agentmemory/session/end"]);
   });
 });
