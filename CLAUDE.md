@@ -756,17 +756,21 @@ provider on managed hosts rather than weakening strict mode; existing fallback h
 
 ## Supported hosts
 
-Claude Code is the only supported host. The Operator installs it through the marketplace plugin
+Claude Code and Codex CLI on Linux are supported. The Operator installs Claude Code support through the marketplace plugin
 (`plugin/.claude-plugin/plugin.json`, which loads `plugin/hooks/hooks.json`, `plugin/.mcp.json`
 and `plugin/skills/`). `agentmemory connect` (`installClaudeCode` in `src/cli/connect/claude-code.ts`)
 wires only the MCP server into `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json` when that is
 set in the process environment); `connect claude-code` is kept as an alias. Build every path
 into Claude Code's config with `getClaudeConfigDir()` / `getClaudeJsonPath()` in
 `src/config.ts`; never join `homedir()` with `.claude` directly.
-`CONNECT_FLAGS` in `src/cli/connect/index.ts` is the source of truth for its accepted flags, the
-`--help` text and the generated `plugin/skills/agentmemory-agents/REFERENCE.md`. Do not add a
-host picker, connect adapters, per-host hook manifests or host payload shims in `src/hooks/` for
-any other agent.
+`agentmemory connect codex` registers the same MCP shim through the Codex CLI and adds
+`SessionStart`, `UserPromptSubmit`, `PostToolUse`, and `Stop` to `$CODEX_HOME/hooks.json`
+(default `~/.codex/hooks.json`). The hooks reuse the standalone scripts in `dist/hooks/`.
+Codex's `SessionStart` also restores context after compaction. Set
+`AGENTMEMORY_INJECT_CONTEXT=true` to enable Injection and review the hooks in Codex's
+`/hooks` browser. Codex prompt Injection searches the typed prompt.
+`CONNECT_FLAGS` supplies the CLI help and generated agent reference. Keep host setup limited
+to Claude Code and Codex CLI on Linux.
 
 ## Relationship to upstream
 
@@ -810,7 +814,7 @@ the patch.
 Every row in both files carries a `disposition`: `already-fixed` (verified against this tree;
 `fixed_by`/`status` names the evidence), `wont-fix` (out of scope here — most often
 upstream-only housekeeping, or code this fork does not carry: the iii engine, npm publishing,
-Windows CI, the deploy tree, a host other than Claude Code, a third-party LLM or
+Windows CI, the deploy tree, unsupported hosts, a third-party LLM or
 embedding provider beyond the OpenAI-compatible, Anthropic and local paths,
 non-English language support, or a multi-user feature (one Operator runs the daemon);
 `wont_fix_reason`

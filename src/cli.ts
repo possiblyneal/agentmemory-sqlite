@@ -59,7 +59,7 @@ import { setBootVerbose } from "./logger.js";
 import { getClaudeConfigDir, hydrateProcessEnvFromFile } from "./config.js";
 import { VERSION } from "./version.js";
 import { getAllTools, ESSENTIAL_TOOLS } from "./mcp/tools-registry.js";
-import { CONNECT_ALIAS, CONNECT_FLAGS } from "./cli/connect/index.js";
+import { CODEX_HOST, CONNECT_ALIAS, CONNECT_FLAGS } from "./cli/connect/index.js";
 
 const ALL_TOOLS_COUNT = getAllTools().length;
 const CORE_TOOLS_COUNT = getAllTools().filter((t) => ESSENTIAL_TOOLS.has(t.name)).length;
@@ -117,6 +117,7 @@ Commands:
   init               Copy bundled .env.example to ~/.agentmemory/.env if absent
   connect            Wire agentmemory's MCP server into Claude Code.
                      \`connect ${CONNECT_ALIAS}\` is accepted as an alias.
+                     \`connect ${CODEX_HOST}\` installs MCP and lifecycle hooks for Codex CLI on Linux.
 ${Object.entries(CONNECT_FLAGS)
   .map(([flag, { help }]) => `                     ${flag}: ${help}`)
   .join("\n")}

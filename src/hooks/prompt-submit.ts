@@ -41,10 +41,10 @@ async function main() {
   const prompt = data.prompt;
   const timestamp = new Date().toISOString();
 
-  // Only Claude Code's UserPromptSubmit reads additionalContext from stdout;
-  // other hosts run this script as telemetry. Subagent prompts are skipped.
+  // Codex transcripts use a different format from the Claude Code reply reader.
+  const transcriptPath = process.argv.includes("--agentmemory-codex") ? undefined : data.transcript_path;
   if (INJECT_CONTEXT && data.hook_event_name === "UserPromptSubmit" && !data.agent_id && typeof prompt === "string") {
-    await injectContext(sessionId, project, prompt, data.transcript_path);
+    await injectContext(sessionId, project, prompt, transcriptPath);
   }
   // Observed after the Injection: indexed first, the prompt would match its
   // own search and dilute every earlier Session's score.

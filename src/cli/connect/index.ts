@@ -3,10 +3,11 @@ import * as p from "@clack/prompts";
 import { installClaudeCode, type ConnectOptions } from "./claude-code.js";
 
 export const CONNECT_ALIAS = "claude-code";
+export const CODEX_HOST = "codex";
 
 export const CONNECT_FLAGS = {
-  "--dry-run": { option: "dryRun", help: "show what would change in ~/.claude.json ($CLAUDE_CONFIG_DIR/.claude.json when set), write nothing" },
-  "--force": { option: "force", help: "rewrite the agentmemory entry even if already wired" },
+  "--dry-run": { option: "dryRun", help: "show what would change in the selected host's configuration, write nothing" },
+  "--force": { option: "force", help: "replace the selected host's agentmemory MCP entry" },
 } as const satisfies Record<string, { option: keyof ConnectOptions; help: string }>;
 
 type ConnectFlag = keyof typeof CONNECT_FLAGS;
@@ -15,35 +16,54 @@ function isConnectFlag(arg: string): arg is ConnectFlag {
   return Object.hasOwn(CONNECT_FLAGS, arg);
 }
 
-export const CONNECT_USAGE = `agentmemory connect ${Object.keys(CONNECT_FLAGS)
+export const CONNECT_USAGE = `agentmemory connect [${CONNECT_ALIAS}|${CODEX_HOST}] ${Object.keys(CONNECT_FLAGS)
   .map((f) => `[${f}]`)
   .join(" ")}`;
 
-export function parseConnectArgs(args: string[]): ConnectOptions {
+export function parseConnectArgs(args: string[]): ConnectOptions & { host?: typeof CODEX_HOST } {
   const opts: ConnectOptions = { dryRun: false, force: false };
+  let target: typeof CONNECT_ALIAS | typeof CODEX_HOST | undefined;
   for (const a of args) {
     if (isConnectFlag(a)) opts[CONNECT_FLAGS[a].option] = true;
     else if (a.startsWith("-")) {
       throw new Error(
         `Unknown flag: ${a}. \`agentmemory connect\` accepts only ${Object.keys(CONNECT_FLAGS).join(", ")}.`,
       );
-    } else if (a.toLowerCase() !== CONNECT_ALIAS) {
-      throw new Error(`Unknown agent: ${a}. Claude Code is the only supported host.`);
+    } else {
+      const host = a.toLowerCase();
+      if (host !== CONNECT_ALIAS && host !== CODEX_HOST) throw new Error(`Unknown agent: ${a}.`);
+      if (target && target !== host) throw new Error("Select one host per connect command.");
+      target = host;
     }
   }
-  return opts;
+  return target === CODEX_HOST ? { ...opts, host: target } : opts;
 }
 
 export async function runConnect(args: string[]): Promise<void> {
   p.intro("agentmemory connect");
 
-  let opts: ConnectOptions;
+  let opts: ReturnType<typeof parseConnectArgs>;
   try {
     opts = parseConnectArgs(args);
   } catch (err) {
     p.log.error(err instanceof Error ? err.message : String(err));
     p.outro(`Usage: ${CONNECT_USAGE}`);
     process.exit(1);
+  }
+
+  if (opts.host === CODEX_HOST) {
+    try {
+      if (platform() !== "linux") throw new Error("Codex integration requires Linux.");
+      const { installCodex } = await import("./codex.js");
+      installCodex(opts);
+      p.outro(opts.dryRun
+        ? "Dry run: nothing was written."
+        : "Open a new Codex session and review the agentmemory hooks in /hooks.");
+    } catch (err) {
+      p.log.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+    return;
   }
 
   if (platform() === "win32") {

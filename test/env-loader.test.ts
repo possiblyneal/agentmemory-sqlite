@@ -98,7 +98,7 @@ describe("loadEnvFile", () => {
 });
 
 describe("hydrateProcessEnvFromFile", () => {
-  const TOUCHED = ["HYDRATE_ONLY", "HYDRATE_WINS", "AGENTMEMORY_VERBOSE", "CLAUDE_CONFIG_DIR"];
+  const TOUCHED = ["HYDRATE_ONLY", "HYDRATE_WINS", "AGENTMEMORY_VERBOSE", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
   beforeEach(() => {
     sandboxHome = mkdtempSync(join(tmpdir(), "agentmemory-hydrate-"));
@@ -139,6 +139,17 @@ describe("hydrateProcessEnvFromFile", () => {
     expect(process.env["CLAUDE_CONFIG_DIR"]).toBeUndefined();
     expect(cfg.getClaudeConfigDir()).toBe(join(sandboxHome, ".claude"));
     expect(cfg.getClaudeJsonPath()).toBe(join(sandboxHome, ".claude.json"));
+  });
+
+  it("takes CODEX_HOME only from the process environment", async () => {
+    writeEnv("CODEX_HOME=/srv/codex-alt");
+    const cfg = await freshConfig();
+    cfg.hydrateProcessEnvFromFile();
+    expect(process.env["CODEX_HOME"]).toBeUndefined();
+
+    process.env["CODEX_HOME"] = "/srv/codex-from-shell";
+    cfg.hydrateProcessEnvFromFile();
+    expect(process.env["CODEX_HOME"]).toBe("/srv/codex-from-shell");
   });
 
   it("turns on the boot log for AGENTMEMORY_VERBOSE set only in the .env", async () => {

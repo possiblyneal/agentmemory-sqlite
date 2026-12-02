@@ -49,7 +49,7 @@ function loadEnvFile() {
 	};
 	return vars;
 }
-const NOT_HYDRATED = new Set(["CLAUDE_CONFIG_DIR"]);
+const NOT_HYDRATED = new Set(["CLAUDE_CONFIG_DIR", "CODEX_HOME"]);
 const hydratedKeys = /* @__PURE__ */ new Set();
 function hydrateEnvFromFile(isUnset) {
 	for (const [key, value] of Object.entries(loadEnvFile())) {
@@ -307,7 +307,8 @@ async function main() {
 	const project = resolveProject(cwd);
 	const prompt = data.prompt;
 	const timestamp = (/* @__PURE__ */ new Date()).toISOString();
-	if (INJECT_CONTEXT && data.hook_event_name === "UserPromptSubmit" && !data.agent_id && typeof prompt === "string") await injectContext(sessionId, project, prompt, data.transcript_path);
+	const transcriptPath = process.argv.includes("--agentmemory-codex") ? void 0 : data.transcript_path;
+	if (INJECT_CONTEXT && data.hook_event_name === "UserPromptSubmit" && !data.agent_id && typeof prompt === "string") await injectContext(sessionId, project, prompt, transcriptPath);
 	fetch(`${REST_URL}/agentmemory/observe`, {
 		method: "POST",
 		headers: authHeaders(),
