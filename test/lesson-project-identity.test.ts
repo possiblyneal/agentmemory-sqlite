@@ -1,0 +1,47 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { verifiedMoves } from "../eval/runner/lesson-project-identity.js";
+import type { Lesson, Session } from "../src/types.js";
+
+const hex = (origin: string) => createHash("sha1").update(origin).digest("hex").slice(0, 6);
+const lesson = (id: string, project: string): Lesson => ({
+  id, content: id, context: "", confidence: 0.5, reinforcements: 0, source: "manual", sourceIds: [], project,
+  tags: [], createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", decayRate: 0.01,
+});
+const session = (project: string, cwd: string) => ({ id: `s-${project}`, project, cwd }) as Session;
+
+describe("verifiedMoves", () => {
+  let root: string;
+  const origin = "https://example.com/owner/kb";
+  beforeEach(() => {
+    mkdirSync(resolve("tmp"), { recursive: true });
+    root = mkdtempSync(join(resolve("tmp"), "identity-"));
+    execFileSync("git", ["init", "-q", root]);
+    execFileSync("git", ["-C", root, "remote", "add", "origin", `${origin}.git`]);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  const sessions = (): Session[] => [session("kb", root), session(`kb-${hex(origin)}`, root)];
+
+  it("moves a Lesson to the sibling whose suffix hashes the checkout's own origin", () => {
+    const moves = verifiedMoves([lesson("a", "kb")], sessions(), { kb: "https://example.com/other/kb" });
+    expect(moves).toMatchObject([{ from: "kb", to: `kb-${hex(origin)}`, lessonIds: ["a"] }]);
+  });
+
+  it("leaves the project alone when its origin is the one that claimed the bare name", () => {
+    expect(verifiedMoves([lesson("a", "kb")], sessions(), { kb: origin })).toEqual([]);
+  });
+
+  it("does not guess when no sibling hashes to the origin", () => {
+    const other = [session("kb", root), session("kb-abcdef", root)];
+    expect(verifiedMoves([lesson("a", "kb")], other, { kb: "x" })).toEqual([]);
+  });
+
+  it("does not move a project whose Sessions have no live checkout", () => {
+    const gone = [session("kb", join(root, "missing")), session(`kb-${hex(origin)}`, root)];
+    expect(verifiedMoves([lesson("a", "kb")], gone, { kb: "x" })).toEqual([]);
+  });
+});
