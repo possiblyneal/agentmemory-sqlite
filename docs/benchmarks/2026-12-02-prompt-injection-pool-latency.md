@@ -2,8 +2,9 @@
 
 In ten bursts of eight requests, the 10-candidate gate returned 77 of
 80 Injections within the 2,500 ms deadline. Width 20 returned 60 and
-width 30 returned 46. All 30 single requests finished in time. The AI
-machine was reserved for the benchmark for the duration of the run.
+width 30 returned 46. All 30 single requests finished in time. The
+benchmark used the AI machine's reranker while five inference ports
+were blocked to other clients.
 
 ## Results
 
@@ -63,7 +64,7 @@ rules and LAN probes verified access to all five ports.
 ## Scope
 
 The synthetic prompt and one store give a latency screen for a fixed
-workload. The daemon host was shared, and the SSH relay adds transport
-overhead compared with direct LAN requests. This run did not measure
+workload. The daemon host was shared, and the SSH relay limits
+comparison with direct LAN requests. This run did not measure
 delivery of labelled facts. The [cohort preflight](./2026-12-01-gate-pool-retry-preflight.md)
 still governs the paired delivery test for #604.
