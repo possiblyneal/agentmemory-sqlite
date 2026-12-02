@@ -2,7 +2,7 @@
 //
 // `mem::backup` (POST /agentmemory/backup): a `VACUUM INTO` snapshot of the
 // live SQLite file written under a unique name, opened read-only and checked
-// (integrity_check, row counts against the live DB), then renamed over
+// (integrity_check and row counts), then renamed over
 // `agentmemory-backup-<UTC timestamp>.sqlite`, after which only files with
 // that name pattern beyond the newest AGENTMEMORY_BACKUP_KEEP are deleted. Any
 // failure leaves no partial file and answers 500, so the backup job that calls
@@ -18,6 +18,8 @@
 import { existsSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
+import { randomUUID } from "node:crypto";
 import type { ApiRequest, ISdk } from "../engine/types.js";
 
 import { getBackupKeep, getSqlitePath } from "../config.js";
@@ -137,6 +139,34 @@ type Response = { status_code: number; body: unknown };
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 export function registerMaintenanceFunctions(sdk: ISdk, state: SqliteState): void {
+  let lastBackup: Promise<unknown> = Promise.resolve();
+  const backup = (dir: string): Promise<SnapshotResult> => {
+    const run = () => new Promise<SnapshotResult>((resolve, reject) => {
+      if (state.databasePath === ":memory:") {
+        try { resolve(snapshotDatabase(state.db, dir)); } catch (err) { reject(err); }
+        return;
+      }
+      const url = import.meta.url.endsWith(".ts")
+        ? new URL("../engine/inproc/backup-worker.mjs", import.meta.url)
+        : new URL("./backup-worker.mjs", import.meta.url);
+      const tmp = join(dir, `agentmemory-snapshot.${Date.now()}.${process.pid}.${randomUUID()}.sqlite`);
+      const worker = new Worker(url, { workerData: { databasePath: state.databasePath, dir, tmp, keep: getBackupKeep() } });
+      let result: SnapshotResult | undefined;
+      let failure: Error | undefined;
+      worker.once("message", (message: SnapshotResult) => { result = message; });
+      worker.once("error", (err) => { failure = err instanceof Error ? err : new Error(String(err)); });
+      worker.once("exit", (code) => {
+        if (result && code === 0) { resolve(result); return; }
+        try {
+          for (const path of [tmp, `${tmp}-wal`, `${tmp}-shm`]) if (existsSync(path)) unlinkSync(path);
+        } catch (err) { logger.error("backup worker cleanup failed", { error: String(err) }); }
+        reject(failure ?? new Error(`Backup worker exited without a result (code ${code})`));
+      });
+    });
+    const next = lastBackup.then(run, run);
+    lastBackup = next.catch(() => undefined);
+    return next;
+  };
   const route = (id: string, path: string, handler: (req: ApiRequest<any>) => Promise<Response>) => {
     sdk.registerFunction(id, handler);
     sdk.registerTrigger({
@@ -149,7 +179,7 @@ export function registerMaintenanceFunctions(sdk: ISdk, state: SqliteState): voi
   sdk.registerFunction("mem::backup-sweep", async () => {
     const dir = dirname(getSqlitePath());
     try {
-      logger.info("daily backup written", snapshotDatabase(state.db, dir));
+      logger.info("daily backup written", await backup(dir));
     } catch (err) {
       logger.error("daily backup FAILED", { dir, error: message(err) });
     }
@@ -158,7 +188,7 @@ export function registerMaintenanceFunctions(sdk: ISdk, state: SqliteState): voi
   route("mem::backup", "/agentmemory/backup", async (req: ApiRequest<{ dir?: string }>) => {
     const dir = typeof req.body?.dir === "string" && req.body.dir ? req.body.dir : dirname(getSqlitePath());
     try {
-      const r = snapshotDatabase(state.db, dir);
+      const r = await backup(dir);
       logger.info("backup snapshot written", r);
       return { status_code: 200, body: r };
     } catch (err) {

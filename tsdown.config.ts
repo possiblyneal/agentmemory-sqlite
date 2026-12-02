@@ -70,6 +70,7 @@ export default defineConfig([
     entry: {
       "local-worker": "src/providers/embedding/local-worker.ts",
       "fact-entailment-worker": "src/providers/fact-entailment-worker.ts",
+      "backup-worker": "src/engine/inproc/backup-worker.mjs",
     },
     outDir: "dist",
     ...shared,

@@ -17,7 +17,7 @@
 // `seq` is the rowid, so it is monotonic across inserts and untouched by an
 // in-place update; `ORDER BY seq` reproduces the engine's insertion order.
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
@@ -144,6 +144,7 @@ function applyOps(current: unknown, ops: UpdateOp[]): unknown {
 
 export class SqliteState {
   readonly db: DatabaseSync;
+  readonly databasePath: string;
   private listener: ((event: StateEvent) => void) | null = null;
   // Scopes with a registered `type:"state"` trigger. Everything else skips the
   // emit entirely, so the payload clone below costs nothing on the hot write
@@ -171,6 +172,7 @@ export class SqliteState {
   private writeCounts = new Map<string, number>();
 
   constructor(path: string) {
+    this.databasePath = path === ":memory:" ? path : resolve(path);
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL");
