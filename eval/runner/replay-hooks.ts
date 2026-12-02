@@ -89,13 +89,14 @@ export function summarizeCounts(log: string): { folded: number; full: number; re
   return counts;
 }
 
-// A summarize call that found no Observations is not a failure; any other
+// A summarize call that found no Observations, or a Stop before the Session's
+// first Observation (the daemon has no Session yet), is not a failure; any other
 // unsuccessful reply is, and a run with failures did not summarize as live.
 export type SummarizeOutcome = "summarized" | "nothing-new" | "failed";
 
 export function summarizeOutcome(body: { success?: boolean; error?: string }): SummarizeOutcome {
   if (body.success === true) return "summarized";
-  return body.error === "no_observations" ? "nothing-new" : "failed";
+  return body.error === "no_observations" || body.error === "session_not_found" ? "nothing-new" : "failed";
 }
 
 export interface HookStepIo {

@@ -11,7 +11,7 @@ export interface AskQuestion {
 // AskUserQuestion contributes only its questions, their options and the
 // Operator's answer.
 export type OperatorInput =
-  | { kind: "typed"; turn: number; text: string }
+  | { kind: "typed"; turn: number; text: string; reply?: string }
   | { kind: "ask"; afterTurn: number; questions: AskQuestion[]; answer: string };
 
 interface PendingAsk {
@@ -77,11 +77,11 @@ function asks(jsonl: string, session: ReplaySession): OperatorInput[] {
 }
 
 // Typed turns and answered questions in the order the Operator gave them.
-export function operatorInputs(jsonl: string, session: ReplaySession): OperatorInput[] {
+export function operatorInputs(jsonl: string, session: ReplaySession, withReplies = false): OperatorInput[] {
   const answered = asks(jsonl, session);
   const out: OperatorInput[] = answered.filter((a) => a.kind === "ask" && a.afterTurn === 0);
   for (const t of session.userTurns) {
-    out.push({ kind: "typed", turn: t.turn, text: t.text });
+    out.push({ kind: "typed", turn: t.turn, text: t.text, ...(withReplies && t.precedingReply && { reply: t.precedingReply }) });
     out.push(...answered.filter((a) => a.kind === "ask" && a.afterTurn === t.turn));
   }
   return out;
@@ -89,10 +89,15 @@ export function operatorInputs(jsonl: string, session: ReplaySession): OperatorI
 
 const MAX_INPUT_CHARS = 1500;
 
+const clipReply = (text: string): string => (text.length > 400 ? `…${text.slice(-400)}` : text);
+
 const clip = (text: string): string => (text.length > MAX_INPUT_CHARS ? `${text.slice(0, MAX_INPUT_CHARS)}…` : text);
 
 export function renderInput(n: number, input: OperatorInput): string {
-  if (input.kind === "typed") return `[${n}] Operator typed: ${clip(input.text)}`;
+  if (input.kind === "typed") {
+    const said = input.reply ? `Agent had just said: ${clipReply(input.reply)}\n` : "";
+    return `[${n}] ${said}Operator typed: ${clip(input.text)}`;
+  }
   const questions = input.questions.map((q) => `${q.question} (options: ${q.options.join(" | ")})`).join("\n");
   return `[${n}] Operator was asked:\n${clip(questions)}\nOperator answered: ${clip(input.answer)}`;
 }
