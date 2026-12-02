@@ -35,6 +35,7 @@ import { selectionOf } from "./replay-selection.js";
 import { loadSessions, type Loaded } from "./replay-load.js";
 import { DECISION_KEY_PATH, DECISION_VERDICTS_PATH, providerComplete } from "./decision-llm.js";
 import { attributeDecision, readSummaryDecisions } from "./decision-attribution.js";
+import { detectRules } from "./correction-key.js";
 import { keyedSessionIds, readDecisionKey, unreachableOrigins, unreachableWarning, type DecisionKey } from "./decision-key.js";
 import { createJudge, decisionOutcomes, openVerdictCache, type Judge } from "./decision-judge.js";
 import { hookPayloads, hookSteps, runHookSteps, summarizeCounts, summarizeOutcome } from "./replay-hooks.js";
@@ -71,6 +72,8 @@ interface Options {
   split: Split;
   keyedOnly: boolean;
   decisionKey: boolean;
+  keyPath?: string;
+  rulesArm: "none" | "corrections";
   attribute: boolean;
   saveCheckpoints: boolean;
   resume: boolean;
@@ -101,6 +104,8 @@ function parseOptions(): Options {
       split: { type: "string" },
       "keyed-only": { type: "boolean", default: false },
       "decision-key": { type: "boolean", default: false },
+      key: { type: "string" },
+      "rules-arm": { type: "string", default: "none" },
       attribute: { type: "boolean", default: false },
       "save-checkpoints": { type: "boolean", default: false },
       resume: { type: "boolean", default: false },
@@ -115,6 +120,15 @@ function parseOptions(): Options {
       atypical: { type: "string", default: DEFAULT_ATYPICAL_PROJECTS.join(",") },
     },
   });
+  const rulesArm = values["rules-arm"];
+  if (rulesArm !== "none" && rulesArm !== "corrections") {
+    console.error(`--rules-arm must be none or corrections, got: ${rulesArm}`);
+    process.exit(2);
+  }
+  if (rulesArm !== "none" && !values["from-checkpoints"]) {
+    console.error("--rules-arm writes Rules into restored checkpoints; pass --from-checkpoints");
+    process.exit(2);
+  }
   const positive = (name: string, raw: string, min = 1): number => {
     const n = Number(raw);
     if (!Number.isInteger(n) || n < min) {
@@ -240,6 +254,8 @@ function parseOptions(): Options {
     split: openSplit(values.split, "replay"),
     keyedOnly: values["keyed-only"] === true,
     decisionKey: values["decision-key"] === true,
+    keyPath: values.key ? resolve(values.key) : undefined,
+    rulesArm,
     attribute: values.attribute === true,
     saveCheckpoints: values["save-checkpoints"] === true,
     resume: values.resume === true,
@@ -267,8 +283,8 @@ interface DecisionScoring {
 function openDecisionScoring(opts: Options): DecisionScoring | undefined {
   if (!opts.decisionKey) return undefined;
   return {
-    key: readDecisionKey(DECISION_KEY_PATH),
-    judge: createJudge(providerComplete(), openVerdictCache(DECISION_VERDICTS_PATH)),
+    key: readDecisionKey(opts.keyPath ?? DECISION_KEY_PATH),
+    judge: createJudge(providerComplete(), openVerdictCache(opts.keyPath ? `${opts.keyPath}.verdicts.ndjson` : DECISION_VERDICTS_PATH)),
   };
 }
 
@@ -655,6 +671,31 @@ async function recordExternal(baseUrl: string, opts: Options, session: ReplaySes
   }
 }
 
+// Rules whose wording the session-start Injection carries.
+function pinnedRules(session: ReplaySession, ingested: ReplaySession[], probes: Probe[]) {
+  const oneLine = (t: string) => t.replace(/\s+/g, " ").trim();
+  const text = oneLine(probes.find((p) => p.kind === "session-start")?.text ?? "");
+  const start = text.indexOf("## Rules");
+  const end = text.indexOf(" ## ", start + 1);
+  const pinned = ingested
+    .filter((s) => s.project === session.project)
+    .flatMap(detectRules)
+    .filter((r) => text.includes(oneLine(r.text).slice(0, 80)))
+    .map((r) => ({ sessionId: r.sessionId, turn: r.turn }));
+  return { pinned, blockChars: start < 0 ? 0 : (end < 0 ? text.length : end) - start };
+}
+
+// The treatment: each correction the repo's cue detects in an earlier Session
+// of this project, saved as a `type: "rule"` Memory in the order it was typed.
+async function writeRules(baseUrl: string, session: ReplaySession, ingested: ReplaySession[]): Promise<number> {
+  const rules = ingested
+    .filter((s) => s.project === session.project)
+    .flatMap(detectRules)
+    .sort((a, b) => a.at.localeCompare(b.at));
+  for (const rule of rules) await post(baseUrl, "remember", { content: rule.text, type: "rule", project: session.project });
+  return rules.length;
+}
+
 async function probeCheckpoints(opts: Options, loaded: Loaded, scored: Set<string>, ndjson: string, decisions?: DecisionScoring): Promise<void> {
   defaultUnlessShellSet("AGENTMEMORY_INJECT_CONTEXT", "true");
   const dir = opts.fromCheckpoints!;
@@ -703,8 +744,10 @@ async function probeCheckpoints(opts: Options, loaded: Loaded, scored: Set<strin
       const resolver: Resolver = { observations: new Map(), sessions: new Map() };
       for (const s of ingested) await recordIngested(sandbox.baseUrl, s, resolver);
       await recordExternal(sandbox.baseUrl, opts, session, resolver);
+      const written = opts.rulesArm === "corrections" ? await writeRules(sandbox.baseUrl, session, ingested) : undefined;
       const probes = await probeSession(sandbox.baseUrl, session, opts.maxPrompts, resolver, opts.queryArm);
-      const base = { ...scoreSession(session, deriveAnswerKey(session, ingested), probes), ...(await injectionGate(sandbox.baseUrl)) };
+      const rules = written === undefined ? {} : { rules: { written, ...pinnedRules(session, ingested, probes) } };
+      const base = { ...scoreSession(session, deriveAnswerKey(session, ingested), probes), ...rules, ...(await injectionGate(sandbox.baseUrl)) };
       const decided = await withDecisions(base, session, ingested, probes, decisions);
       const score = opts.attribute && decisions ? await withAttribution(decided, decisions.key, decisions.judge, sandbox.sqlitePath) : decided;
       scores.push(score);

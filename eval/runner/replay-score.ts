@@ -82,6 +82,9 @@ export interface SessionScore {
   decisions?: DecisionOutcome[];
   latencies: Array<{ kind: ProbeKind; ms: number }>;
   turnOwn?: TurnOwn;
+  // `--rules-arm`: the corrections written as Rules before the probes, and the
+  // ones the session-start Injection pinned.
+  rules?: { written: number; pinned: Array<{ sessionId: string; turn: number }>; blockChars: number };
   injectionGate?: { calls: number; fallbacks: number };
 }
 
