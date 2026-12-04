@@ -117,6 +117,13 @@ export async function relevantOrder(
   }
 
   gate.calls++;
+  const startedAt = performance.now();
+  const logCall = (outcome: string) =>
+    logger.info("Injection Gate call", {
+      documents: documents.length,
+      ms: Math.round(performance.now() - startedAt),
+      outcome,
+    });
   try {
     const response = await fetchWithTimeout(
       config.url,
@@ -136,12 +143,15 @@ export async function relevantOrder(
     });
     const scores = parseScores(body, documents.length);
     gate.failing = false;
+    logCall("scored");
     return scores
       .map((score, index) => ({ score, index }))
       .filter(({ score }) => score >= config.minScore)
       .sort((a, b) => b.score - a.score);
   } catch (err) {
-    recordFailure(failureReason(err), config.url);
+    const reason = failureReason(err);
+    logCall(reason);
+    recordFailure(reason, config.url);
     return null;
   }
 }
