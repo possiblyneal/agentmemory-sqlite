@@ -222,6 +222,56 @@ describe("Diagnostics Functions", () => {
       expect(result.checks.find((c) => c.name === "observations-ok")).toBeDefined();
     });
 
+    describe("parked Compression", () => {
+      const HOUR = 60 * 60 * 1000;
+      const park = (id: string, reason: string, ageMs: number) =>
+        kv.set(KV.compressPending, id, {
+          observationId: id,
+          sessionId: "ses_parked",
+          reason,
+          failedAt: new Date(Date.now() - ageMs).toISOString(),
+          queuedAt: new Date(Date.now() - ageMs).toISOString(),
+          attempts: 1,
+        });
+      const run = async () =>
+        ((await sdk.trigger("mem::diagnose", { categories: ["observations"] })) as {
+          checks: DiagnosticCheck[];
+        }).checks;
+
+      it("adds no check and keeps the compressed message when nothing is parked", async () => {
+        const checks = await run();
+        expect(checks.some((c) => c.name.startsWith("compression-parked:"))).toBe(false);
+        expect(checks.find((c) => c.name === "observations-ok")!.message).toContain("compressed and indexable");
+      });
+
+      it("warns with the count and age once the oldest parked entry passes 24 h, and stops calling them compressed", async () => {
+        await park("obs_old", "compression_failed", 30 * HOUR);
+        await park("obs_new", "compression_failed", 2 * HOUR);
+        await park("obs_quarantined", "validation_failed", 3 * HOUR);
+
+        const checks = await run();
+        const parked = checks.find((c) => c.name === "compression-parked:3");
+        expect(parked).toBeDefined();
+        expect(parked!.status).toBe("warn");
+        expect(parked!.message).toContain("oldest failed 30 h ago");
+        const ok = checks.find((c) => c.name === "observations-ok")!;
+        expect(ok.message).not.toContain("compressed and indexable");
+        expect(ok.message).toContain("3 of them are degraded synthetic records");
+      });
+
+      it("passes while every parked entry is younger than 24 h", async () => {
+        await park("obs_recent", "compression_failed", 2 * HOUR);
+        const parked = (await run()).find((c) => c.name === "compression-parked:1");
+        expect(parked!.status).toBe("pass");
+      });
+
+      it("does not count a queued entry, which is still in flight", async () => {
+        await park("obs_queued", "queued", 30 * HOUR);
+        const checks = await run();
+        expect(checks.some((c) => c.name.startsWith("compression-parked:"))).toBe(false);
+      });
+    });
+
     it("splits Observations whose Session is gone by whether a Session Summary names their project", async () => {
       await seedSessionless(kv, "ses_evicted", { summary: true });
       await seedSessionless(kv, "ses_unknown", { summary: false });

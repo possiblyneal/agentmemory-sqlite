@@ -11,6 +11,8 @@ import { injectionGateState } from "./prompt-rerank.js";
 import { inferMemoryProjects } from "./migrate.js";
 import { loadProjectTime } from "../state/project-time.js";
 import { injectedItemUse } from "./injections.js";
+import { QUEUED } from "./compress-batch.js";
+import { scanScope } from "./recompress-orphans.js";
 import type { AccessLog } from "./access-tracker.js";
 import type {
   DiagnosticCheck,
@@ -51,6 +53,7 @@ const UNUSED_INJECTION_WARN_SHARE = 0.5;
 const UNUSED_INJECTION_MIN_ITEMS = 10;
 // An Injection younger than this has not had a fair chance to be used yet.
 const UNUSED_INJECTION_SETTLE_MS = ONE_HOUR_MS;
+const PARKED_COMPRESSION_WARN_AGE_MS = TWENTY_FOUR_HOURS_MS;
 
 function lastActivity(session: Session): string {
   return session.updatedAt ?? session.startedAt;
@@ -71,6 +74,23 @@ function isStrandedRaw(o: Record<string, unknown>, now: number): boolean {
   if (typeof o["hookType"] !== "string") return false;
   const ts = new Date(String(o["timestamp"])).getTime();
   return !(Number.isFinite(ts) && now - ts < ONE_HOUR_MS);
+}
+
+type ParkedCompression = { count: number; oldestAt: number | null };
+
+// A parked entry is an Observation kept as a synthetic record after a failed
+// Compression; it has a narrative, so the raw-shape check above cannot see it.
+// A `queued` entry is still in flight and is not parked.
+async function parkedCompression(kv: StateKV): Promise<ParkedCompression> {
+  let count = 0;
+  let oldestAt: number | null = null;
+  for await (const entry of scanScope<{ reason?: string; failedAt?: string }>(kv, KV.compressPending)) {
+    if (entry?.reason === QUEUED) continue;
+    count++;
+    const at = new Date(String(entry?.failedAt)).getTime();
+    if (Number.isFinite(at) && (oldestAt === null || at < oldestAt)) oldestAt = at;
+  }
+  return { count, oldestAt };
 }
 
 type SessionlessScope = {
@@ -206,6 +226,7 @@ export function registerDiagnosticsFunction(sdk: ISdk, kv: StateKV): void {
       // 2026-08-18 and accumulated 411 unreachable observations.
       if (categories.includes("observations")) {
         const sessions = await kv.list<Session>(KV.sessions);
+        const parked = await parkedCompression(kv);
         const orphaned: string[] = [];
         let total = 0;
 
@@ -235,7 +256,29 @@ export function registerDiagnosticsFunction(sdk: ISdk, kv: StateKV): void {
             name: "observations-ok",
             category: "observations",
             status: "pass",
-            message: `All ${total} Observations of known Sessions are compressed and indexable`,
+            message:
+              parked.count === 0
+                ? `All ${total} Observations of known Sessions are compressed and indexable`
+                : `All ${total} Observations of known Sessions are indexable; ${parked.count} of them are ` +
+                  `degraded synthetic records awaiting recompression`,
+            fixable: false,
+          });
+        }
+
+        if (parked.count > 0) {
+          const ageMs = parked.oldestAt === null ? null : now - parked.oldestAt;
+          const stale = ageMs !== null && ageMs > PARKED_COMPRESSION_WARN_AGE_MS;
+          checks.push({
+            name: `compression-parked:${parked.count}`,
+            category: "observations",
+            status: stale ? "warn" : "pass",
+            message:
+              `${parked.count} Observations are parked after a failed Compression and held as synthetic records` +
+              (ageMs === null
+                ? "; the oldest has no failure time"
+                : `; the oldest failed ${Math.floor(ageMs / ONE_HOUR_MS)} h ago`) +
+              `; warns past ${PARKED_COMPRESSION_WARN_AGE_MS / ONE_HOUR_MS} h. ` +
+              `The hourly recompress sweep drains them (POST /agentmemory/recompress-orphans to run it now).`,
             fixable: false,
           });
         }

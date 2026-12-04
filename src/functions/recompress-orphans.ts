@@ -13,7 +13,7 @@ const DEFAULT_LIMIT = 50;
 const SWEEP_LIMIT = 1000;
 const SCAN_PAGE_SIZE = 128;
 
-async function* scanScope<T>(kv: StateKV, scope: string): AsyncGenerator<T> {
+export async function* scanScope<T>(kv: StateKV, scope: string): AsyncGenerator<T> {
   let after: string | undefined;
   for (;;) {
     const page = await kv.listPage<T>(scope, after, SCAN_PAGE_SIZE);
