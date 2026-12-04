@@ -1,9 +1,9 @@
 # 2026-12-04 — Releasing the prompt-context lane during the rerank (#643)
 
 **Verdict:** rejected. At 32 Sessions the candidate's median first Injections in time were 5 of 32, against 6 of 32 for `main`; the keep rule needed the gate-off count of 32.
-**Candidate:** `api::prompt-context` ran `mem::prompt-context`'s search and rendering in two `ShedQueue` turns and awaited `gateByRelevance` between them, so reranks overlap (`src/functions/prompt-context.ts`, `src/triggers/api.ts`, `test/prompt-rerank-gate.test.ts`; 155 insertions, 74 deletions). Typecheck and the 31 tests of `test/prompt-rerank-gate.test.ts` passed; the diff is not committed (attached to #643).
+**Candidate:** `api::prompt-context` ran `mem::prompt-context`'s search and rendering in two `ShedQueue` turns and awaited `gateByRelevance` between them, so reranks overlap (`src/functions/prompt-context.ts`, `src/triggers/api.ts`, `test/prompt-rerank-gate.test.ts`; 155 insertions, 74 deletions). Typecheck and the 31 tests of `test/prompt-rerank-gate.test.ts` passed; the diff is not committed (posted as a comment on #643, which holds the lane build's source).
 **Base:** `0adc1156` (main). Both arms are built copies run with `--cli` (`tmp/burst-builds/main`, `tmp/burst-builds/lane`).
-**Bench:** `npm run eval:burst`, same setup as [the gate-off baseline](./2026-12-04-injection-gate-burst.md): 20,000 seeded Observations, calls abandoned at 2,500 ms, BM25 only, gate on (`AGENTMEMORY_PROMPT_RERANK_URL=http://ai.lan:9202/v1/rerank`, 1,000 ms cap), 8 and 32 Sessions, 5 runs per arm, `--max-load 8`.
+**Bench:** `npm run eval:burst`, same setup as [the gate-off baseline](./2026-12-04-injection-gate-burst.md): 20,000 seeded Observations, calls abandoned at 2,500 ms, BM25 only, gate on (`AGENTMEMORY_PROMPT_RERANK_URL=http://ai.lan:9202/v1/rerank`, 1,000 ms cap), 8 and 32 Sessions, 5 runs per arm, `--max-load 8`. The runner proceeds after its wait limit, so lane-32 run 4 ran at load 10.3, above that ceiling (its `/livez` max was 3,476 ms).
 **Host load:** 4.4 to 10.3 before a run (the baseline scorecard ran at 1.3 to 2.9), so these numbers are not comparable with that scorecard's; only the two arms here are compared, and they ran interleaved.
 
 ## Per run
@@ -43,7 +43,7 @@
 - At 8 Sessions the lane change lowered the median first-prompt p50 from 1,535 to 631 ms and put every first Injection in time in all 5 runs (main missed one in 2 of 5).
 - At 32 Sessions the first Injections in time did not improve: median 5 against 6, and the lane arm's runs spread from 0 to 9. Its later-prompt p95 fell (median 582 against 2,501 ms, but 2,500 in run 3), which the keep rule's second clause asked for, yet the first clause fails.
 - Why the first Injections still miss was not measured in these runs. The baseline scorecard's one-off probe found the reranker answers 5 concurrent calls one after another (0.27 to 1.14 s), so overlapping the calls would move the wait from the lane to the reranker rather than remove it; this run did not read gate fallbacks or the cooldown, so that is a hypothesis.
-- Run 3 of the lane arm (0 of 32 in time, 31 of 32 session-starts) ran at load 4.4, the lowest of the lane runs, so load does not explain it.
+- Run 3 of the lane arm (0 of 32 in time, 31 of 32 session-starts) had the lowest load before the run of the lane's 32-Session runs (4.4); load during the run was not recorded, and its `/livez` max was 1,463 ms.
 
 ## Reproduce
 
