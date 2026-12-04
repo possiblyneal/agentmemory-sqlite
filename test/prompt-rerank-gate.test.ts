@@ -116,6 +116,23 @@ describe("mem::prompt-context reranker gate", () => {
     expect((await run()).injected.map((r) => r.id)).toEqual(["obs_c", "obs_b"]);
   });
 
+  it("logs each gate call with its document count, duration and outcome", async () => {
+    hits = bm25Hits();
+    reply = scoring({ obs_a: 0.9, obs_b: 0.9, obs_c: 0.9 });
+    await run();
+    expect(logger.info).toHaveBeenCalledWith(
+      "Injection Gate call",
+      expect.objectContaining({ documents: 3, outcome: "scored", ms: expect.any(Number) }),
+    );
+
+    reply = () => ({ status: 500, body: "boom" });
+    await run();
+    expect(logger.info).toHaveBeenCalledWith(
+      "Injection Gate call",
+      expect.objectContaining({ documents: 3, outcome: "http_500" }),
+    );
+  });
+
   it("injects nothing when every candidate is gated out", async () => {
     hits = bm25Hits();
     reply = scoring({ obs_a: 0.001, obs_b: 0.002, obs_c: 0.0 });
