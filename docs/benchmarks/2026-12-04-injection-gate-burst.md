@@ -1,6 +1,6 @@
 # 2026-12-04 — Injection Gate under a Session burst
 
-**Commit:** `5bd3c7e4` (main) plus an uncommitted `Injection Gate call` log line in `src/functions/prompt-rerank.ts`; both arms ran the same build
+**Commit:** `5bd3c7e4` (main) plus the `Injection Gate call` log line in `src/functions/prompt-rerank.ts`, which `7b598bf9` commits; both arms ran the same build, and the line only logs, so `5bd3c7e4` reproduces the bench
 **Bench:** `npm run eval:burst` (`eval/runner/burst.ts`): virtual Sessions opening within 2 s over a restarted daemon, hook-shaped traffic, calls abandoned at the hooks' 2,500 ms deadline (`INJECT_TIMEOUT_MS`)
 **N:** 8 and 32 Sessions per run, 5 runs per arm; 20,000 seeded Observations (12 Sessions of one project, this repository's own text)
 **K:** none (latency only)
@@ -67,7 +67,7 @@ The concurrent calls finish one after another, so the reranker serves them one a
 
 ## Limits
 
-- **Gate engagement is inferred, not read.** The run files carry no gate call or fallback counts, and the sandbox daemon's log was not kept. The `gate on` arm's latency jump and its identical setup to `gate off` apart from the URL are the evidence the gate ran. The `Injection Gate call` log line added with this scorecard would record it next time. The 12-02 lesson applies: confirm a gate arm from `injectionGate.calls` and `fallbacks`, not from the arm's name.
+- **Gate engagement is inferred, not read.** The run files carry no gate call or fallback counts, and the sandbox daemon's log was not kept. The `gate on` arm's latency jump and its identical setup to `gate off` apart from the URL are the evidence the gate ran. The `Injection Gate call` log line added with this scorecard would record it next time. `eval/README.md` (replay probes) reads `injectionGate` (`{calls, fallbacks}`) from the sandbox's `/diagnostics`; the burst runner does not, so a later run should record it.
 - **Whether the gate fell back or timed out in the `on` arm is unknown.** A 1,000 ms cap with a 60 s cooldown could have made later calls skip it. The p50 of 2,500 ms at 32 Sessions says most first prompts were late whichever path they took.
 - **32 Sessions in 2 s is harsher than the live traffic.** The live misses came with a handful of Sessions. This bench shows no loss at 8 Sessions, and the 3 to 5 Session range was not measured.
 - **The reranker is shared.** Other traffic on `ai.lan:9202` during the runs was not checked.
@@ -88,4 +88,4 @@ for n in 1 2 3 4 5; do
 done
 ```
 
-Results land in `tmp/eval-burst/<label>/run-<n>.json`; `--cli` is not used, so both arms run the current `dist/`.
+`eval:burst` skips a run whose `run-<n>.json` already exists (`eval/runner/burst.ts:175`), so each pass of the loop adds run `n` only. The reranker timings under Isolated reranker timing were one-off `curl` probes against `http://ai.lan:9202/v1/rerank` and the live daemon, taken by hand and not reproducible from this block. Results land in `tmp/eval-burst/<label>/run-<n>.json`; `--cli` is not used, so both arms run the current `dist/`.
