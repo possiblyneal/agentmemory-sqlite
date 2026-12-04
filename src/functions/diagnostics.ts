@@ -281,8 +281,8 @@ export function registerDiagnosticsFunction(sdk: ISdk, kv: StateKV): void {
             message:
               degraded === 0
                 ? `All ${total} Observations of known Sessions are compressed and indexable`
-                : `All ${total} Observations of known Sessions are indexable; ${degraded} stored Observations ` +
-                  `are held as degraded synthetic records after a failed Compression`,
+                : `${total} Observations of known Sessions are indexable. Separately, ${degraded} stored Observations ` +
+                  `are held as degraded synthetic records awaiting recompression`,
             fixable: false,
           });
         }
@@ -295,10 +295,10 @@ export function registerDiagnosticsFunction(sdk: ISdk, kv: StateKV): void {
             category: "observations",
             status: stale ? "warn" : "pass",
             message:
-              `${parked.retryable} Observations are parked after a failed Compression and held as synthetic records` +
+              `${parked.retryable} Observations are parked after a failed or lost Compression and held as synthetic records` +
               (ageMs === null
-                ? "; the oldest has no failure time"
-                : `; the oldest failed ${Math.floor(ageMs / ONE_HOUR_MS)} h ago`) +
+                ? "; the oldest has no recorded time"
+                : `; the oldest has waited ${Math.floor(ageMs / ONE_HOUR_MS)} h`) +
               `; warns past ${PARKED_COMPRESSION_WARN_AGE_MS / ONE_HOUR_MS} h. ` +
               `The hourly recompress sweep retries them (POST /agentmemory/recompress-orphans to run it now).`,
             fixable: false,

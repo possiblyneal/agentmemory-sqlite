@@ -260,10 +260,10 @@ describe("Diagnostics Functions", () => {
         const parked = checks.find((c) => c.name === "compression-parked:3");
         expect(parked).toBeDefined();
         expect(parked!.status).toBe("warn");
-        expect(parked!.message).toContain("oldest failed 30 h ago");
+        expect(parked!.message).toContain("oldest has waited 30 h");
         const ok = checks.find((c) => c.name === "observations-ok")!;
         expect(ok.message).not.toContain("compressed and indexable");
-        expect(ok.message).toContain("3 stored Observations are held as degraded synthetic records");
+        expect(ok.message).toContain("Separately, 3 stored Observations are held as degraded synthetic records");
       });
 
       it("passes while every retryable entry is younger than 24 h", async () => {
