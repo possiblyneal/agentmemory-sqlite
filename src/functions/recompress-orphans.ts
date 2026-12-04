@@ -7,13 +7,13 @@ import { logger } from "../logger.js";
 import { QUEUED } from "./compress-batch.js";
 import { yieldToEventLoop } from "../utils/event-loop.js";
 
-const GRACE_MS = 60 * 60 * 1000;
-const MAX_ATTEMPTS = 5;
+export const GRACE_MS = 60 * 60 * 1000;
+export const MAX_ATTEMPTS = 5;
 const DEFAULT_LIMIT = 50;
 const SWEEP_LIMIT = 1000;
 const SCAN_PAGE_SIZE = 128;
 
-async function* scanScope<T>(kv: StateKV, scope: string): AsyncGenerator<T> {
+export async function* scanScope<T>(kv: StateKV, scope: string): AsyncGenerator<T> {
   let after: string | undefined;
   for (;;) {
     const page = await kv.listPage<T>(scope, after, SCAN_PAGE_SIZE);
@@ -203,7 +203,7 @@ async function recompressOrphans(sdk: ISdk, kv: StateKV, body: RecompressOptions
 }
 
 // Evicted or forgotten: compressing it now would resurrect it.
-async function isGone(kv: StateKV, sessionId: string, observationId: string): Promise<boolean> {
+export async function isGone(kv: StateKV, sessionId: string, observationId: string): Promise<boolean> {
   return !(await kv.get(KV.observations(sessionId), observationId));
 }
 

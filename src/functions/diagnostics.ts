@@ -11,6 +11,8 @@ import { injectionGateState } from "./prompt-rerank.js";
 import { inferMemoryProjects } from "./migrate.js";
 import { loadProjectTime } from "../state/project-time.js";
 import { injectedItemUse } from "./injections.js";
+import { QUEUED } from "./compress-batch.js";
+import { GRACE_MS, MAX_ATTEMPTS, isGone, scanScope } from "./recompress-orphans.js";
 import type { AccessLog } from "./access-tracker.js";
 import type {
   DiagnosticCheck,
@@ -51,6 +53,7 @@ const UNUSED_INJECTION_WARN_SHARE = 0.5;
 const UNUSED_INJECTION_MIN_ITEMS = 10;
 // An Injection younger than this has not had a fair chance to be used yet.
 const UNUSED_INJECTION_SETTLE_MS = ONE_HOUR_MS;
+const PARKED_COMPRESSION_WARN_AGE_MS = TWENTY_FOUR_HOURS_MS;
 
 function lastActivity(session: Session): string {
   return session.updatedAt ?? session.startedAt;
@@ -71,6 +74,44 @@ function isStrandedRaw(o: Record<string, unknown>, now: number): boolean {
   if (typeof o["hookType"] !== "string") return false;
   const ts = new Date(String(o["timestamp"])).getTime();
   return !(Number.isFinite(ts) && now - ts < ONE_HOUR_MS);
+}
+
+type ParkedCompression = {
+  retryable: number;
+  quarantined: number;
+  oldestRetryableAt: number | null;
+};
+
+// A parked entry is a stored Observation kept as a synthetic record after a
+// failed Compression; it has a narrative, so the raw-shape check above cannot
+// see it. An entry whose Observation is gone is not counted (the sweep deletes
+// it), nor is a `queued` entry still inside the sweep's grace. Quarantined
+// entries are skipped by the sweep unless it is asked to requeue them.
+async function parkedCompression(kv: StateKV, now: number): Promise<ParkedCompression> {
+  const parked: ParkedCompression = { retryable: 0, quarantined: 0, oldestRetryableAt: null };
+  for await (const entry of scanScope<{
+    observationId?: string;
+    sessionId?: string;
+    reason?: string;
+    failedAt?: string;
+    queuedAt?: string;
+    attempts?: number;
+  }>(kv, KV.compressPending)) {
+    if (typeof entry?.observationId !== "string" || typeof entry?.sessionId !== "string") continue;
+    const queued = entry.reason === QUEUED;
+    const at = new Date(String(queued ? entry.queuedAt : entry.failedAt)).getTime();
+    if (queued && Number.isFinite(at) && now - at < GRACE_MS) continue;
+    if (await isGone(kv, entry.sessionId, entry.observationId)) continue;
+    if ((entry.attempts ?? 0) >= MAX_ATTEMPTS) {
+      parked.quarantined++;
+      continue;
+    }
+    parked.retryable++;
+    if (Number.isFinite(at) && (parked.oldestRetryableAt === null || at < parked.oldestRetryableAt)) {
+      parked.oldestRetryableAt = at;
+    }
+  }
+  return parked;
 }
 
 type SessionlessScope = {
@@ -206,6 +247,8 @@ export function registerDiagnosticsFunction(sdk: ISdk, kv: StateKV): void {
       // 2026-08-18 and accumulated 411 unreachable observations.
       if (categories.includes("observations")) {
         const sessions = await kv.list<Session>(KV.sessions);
+        const parked = await parkedCompression(kv, now);
+        const degraded = parked.retryable + parked.quarantined;
         const orphaned: string[] = [];
         let total = 0;
 
@@ -235,7 +278,41 @@ export function registerDiagnosticsFunction(sdk: ISdk, kv: StateKV): void {
             name: "observations-ok",
             category: "observations",
             status: "pass",
-            message: `All ${total} Observations of known Sessions are compressed and indexable`,
+            message:
+              degraded === 0
+                ? `All ${total} Observations of known Sessions are compressed and indexable`
+                : `${total} Observations of known Sessions are indexable. Separately, ${degraded} stored Observations ` +
+                  `are held as degraded synthetic records awaiting recompression`,
+            fixable: false,
+          });
+        }
+
+        if (parked.retryable > 0) {
+          const ageMs = parked.oldestRetryableAt === null ? null : now - parked.oldestRetryableAt;
+          const stale = ageMs !== null && ageMs > PARKED_COMPRESSION_WARN_AGE_MS;
+          checks.push({
+            name: `compression-parked:${parked.retryable}`,
+            category: "observations",
+            status: stale ? "warn" : "pass",
+            message:
+              `${parked.retryable} Observations are parked after a failed or lost Compression and held as synthetic records` +
+              (ageMs === null
+                ? "; the oldest has no recorded time"
+                : `; the oldest has waited ${Math.floor(ageMs / ONE_HOUR_MS)} h`) +
+              `; warns past ${PARKED_COMPRESSION_WARN_AGE_MS / ONE_HOUR_MS} h. ` +
+              `The hourly recompress sweep retries them (POST /agentmemory/recompress-orphans to run it now).`,
+            fixable: false,
+          });
+        }
+
+        if (parked.quarantined > 0) {
+          checks.push({
+            name: `compression-quarantined:${parked.quarantined}`,
+            category: "observations",
+            status: "warn",
+            message:
+              `${parked.quarantined} Observations failed Compression ${MAX_ATTEMPTS} times and are held as synthetic records. ` +
+              `The sweep skips them; POST /agentmemory/recompress-orphans with requeueQuarantined: true retries them.`,
             fixable: false,
           });
         }
