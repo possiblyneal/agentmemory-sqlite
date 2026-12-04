@@ -224,15 +224,22 @@ describe("Diagnostics Functions", () => {
 
     describe("parked Compression", () => {
       const HOUR = 60 * 60 * 1000;
-      const park = (id: string, reason: string, ageMs: number) =>
-        kv.set(KV.compressPending, id, {
+      const park = async (
+        id: string,
+        reason: string,
+        ageMs: number,
+        opts: { attempts?: number; stored?: boolean } = {},
+      ) => {
+        if (opts.stored !== false) await kv.set(KV.observations("ses_parked"), id, { id });
+        await kv.set(KV.compressPending, id, {
           observationId: id,
           sessionId: "ses_parked",
           reason,
           failedAt: new Date(Date.now() - ageMs).toISOString(),
           queuedAt: new Date(Date.now() - ageMs).toISOString(),
-          attempts: 1,
+          attempts: opts.attempts ?? 1,
         });
+      };
       const run = async () =>
         ((await sdk.trigger("mem::diagnose", { categories: ["observations"] })) as {
           checks: DiagnosticCheck[];
@@ -240,14 +247,14 @@ describe("Diagnostics Functions", () => {
 
       it("adds no check and keeps the compressed message when nothing is parked", async () => {
         const checks = await run();
-        expect(checks.some((c) => c.name.startsWith("compression-parked:"))).toBe(false);
+        expect(checks.some((c) => c.name.startsWith("compression-"))).toBe(false);
         expect(checks.find((c) => c.name === "observations-ok")!.message).toContain("compressed and indexable");
       });
 
-      it("warns with the count and age once the oldest parked entry passes 24 h, and stops calling them compressed", async () => {
+      it("warns with the count and age once the oldest retryable entry passes 24 h, and stops calling them compressed", async () => {
         await park("obs_old", "compression_failed", 30 * HOUR);
         await park("obs_new", "compression_failed", 2 * HOUR);
-        await park("obs_quarantined", "validation_failed", 3 * HOUR);
+        await park("obs_invalid", "validation_failed", 3 * HOUR);
 
         const checks = await run();
         const parked = checks.find((c) => c.name === "compression-parked:3");
@@ -256,19 +263,42 @@ describe("Diagnostics Functions", () => {
         expect(parked!.message).toContain("oldest failed 30 h ago");
         const ok = checks.find((c) => c.name === "observations-ok")!;
         expect(ok.message).not.toContain("compressed and indexable");
-        expect(ok.message).toContain("3 of them are degraded synthetic records");
+        expect(ok.message).toContain("3 stored Observations are held as degraded synthetic records");
       });
 
-      it("passes while every parked entry is younger than 24 h", async () => {
+      it("passes while every retryable entry is younger than 24 h", async () => {
         await park("obs_recent", "compression_failed", 2 * HOUR);
         const parked = (await run()).find((c) => c.name === "compression-parked:1");
         expect(parked!.status).toBe("pass");
       });
 
-      it("does not count a queued entry, which is still in flight", async () => {
-        await park("obs_queued", "queued", 30 * HOUR);
+      it("does not count a queued entry still inside the sweep's grace", async () => {
+        await park("obs_queued", "queued", 30 * 60 * 1000);
         const checks = await run();
-        expect(checks.some((c) => c.name.startsWith("compression-parked:"))).toBe(false);
+        expect(checks.some((c) => c.name.startsWith("compression-"))).toBe(false);
+      });
+
+      it("counts a queued entry the batch lost, past the grace", async () => {
+        await park("obs_lost", "queued", 30 * HOUR);
+        const parked = (await run()).find((c) => c.name === "compression-parked:1");
+        expect(parked!.status).toBe("warn");
+      });
+
+      it("does not count an entry whose Observation is gone", async () => {
+        await park("obs_evicted", "compression_failed", 30 * HOUR, { stored: false });
+        const checks = await run();
+        expect(checks.some((c) => c.name.startsWith("compression-"))).toBe(false);
+        expect(checks.find((c) => c.name === "observations-ok")!.message).toContain("compressed and indexable");
+      });
+
+      it("reports a quarantined entry apart, with the way to requeue it, and keeps it out of the age warning", async () => {
+        await park("obs_stuck", "compression_failed", 30 * HOUR, { attempts: 5 });
+        await park("obs_fresh", "compression_failed", 2 * HOUR);
+        const checks = await run();
+        expect(checks.find((c) => c.name === "compression-parked:1")!.status).toBe("pass");
+        const quarantined = checks.find((c) => c.name === "compression-quarantined:1");
+        expect(quarantined!.status).toBe("warn");
+        expect(quarantined!.message).toContain("requeueQuarantined: true");
       });
     });
 
