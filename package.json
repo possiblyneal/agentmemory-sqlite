@@ -35,6 +35,7 @@
     "eval:replay": "tsx eval/runner/replay.ts",
     "eval:decision-key": "tsx eval/runner/decision-key-run.ts",
     "eval:correction-key": "tsx eval/runner/correction-key-run.ts",
+    "eval:rule-approval": "tsx eval/runner/rule-approval.ts",
     "eval:beam": "tsx eval/runner/beam.ts",
     "eval:pmb": "tsx eval/runner/pmb.ts",
     "eval:suite": "tsx eval/runner/suite.ts",

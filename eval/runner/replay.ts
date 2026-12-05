@@ -76,7 +76,8 @@ interface Options {
   startupOnly?: boolean;
   cachedDecisions?: boolean;
   keyPath?: string;
-  rulesArm: "none" | "corrections";
+  rulesArm: "none" | "corrections" | "approved";
+  approvedRules?: ReadonlySet<string>;
   attribute: boolean;
   saveCheckpoints: boolean;
   resume: boolean;
@@ -111,6 +112,7 @@ function parseOptions(): Options {
       "cached-decisions": { type: "boolean", default: false },
       key: { type: "string" },
       "rules-arm": { type: "string", default: "none" },
+      "approved-rules": { type: "string" },
       attribute: { type: "boolean", default: false },
       "save-checkpoints": { type: "boolean", default: false },
       resume: { type: "boolean", default: false },
@@ -126,8 +128,12 @@ function parseOptions(): Options {
     },
   });
   const rulesArm = values["rules-arm"];
-  if (rulesArm !== "none" && rulesArm !== "corrections") {
-    console.error(`--rules-arm must be none or corrections, got: ${rulesArm}`);
+  if (rulesArm !== "none" && rulesArm !== "corrections" && rulesArm !== "approved") {
+    console.error(`--rules-arm must be none, corrections or approved, got: ${rulesArm}`);
+    process.exit(2);
+  }
+  if ((rulesArm === "approved") !== Boolean(values["approved-rules"])) {
+    console.error("--rules-arm approved needs --approved-rules <file>, and --approved-rules needs that arm");
     process.exit(2);
   }
   if (rulesArm !== "none" && !values["from-checkpoints"]) {
@@ -274,6 +280,7 @@ function parseOptions(): Options {
     ...(values["cached-decisions"] && { cachedDecisions: true }),
     keyPath: values.key ? resolve(values.key) : undefined,
     rulesArm,
+    ...(values["approved-rules"] && { approvedRules: readApprovedRules(resolve(values["approved-rules"])) }),
     attribute: values.attribute === true,
     saveCheckpoints: values["save-checkpoints"] === true,
     resume: values.resume === true,
@@ -722,7 +729,7 @@ async function recordExternal(baseUrl: string, opts: Options, session: ReplaySes
 }
 
 // Rules whose wording the session-start Injection carries.
-function pinnedRules(session: ReplaySession, ingested: ReplaySession[], probes: Probe[]) {
+function pinnedRules(opts: Options, session: ReplaySession, ingested: ReplaySession[], probes: Probe[]) {
   const oneLine = (t: string) => t.replace(/\s+/g, " ").trim();
   const text = oneLine(probes.find((p) => p.kind === "session-start")?.text ?? "");
   const start = text.indexOf("## Rules");
@@ -730,17 +737,30 @@ function pinnedRules(session: ReplaySession, ingested: ReplaySession[], probes: 
   const pinned = ingested
     .filter((s) => s.project === session.project)
     .flatMap(detectRules)
+    .filter((r) => isArmRule(opts, r))
     .filter((r) => text.includes(oneLine(r.text).slice(0, 80)))
     .map((r) => ({ sessionId: r.sessionId, turn: r.turn }));
   return { pinned, blockChars: start < 0 ? 0 : (end < 0 ? text.length : end) - start };
 }
 
+// `--approved-rules` is a JSON array of "<sessionId>:<turn>" the review kept.
+function readApprovedRules(path: string): ReadonlySet<string> {
+  const ids: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new Error(`${path} must be a JSON array of "<sessionId>:<turn>" strings`);
+  return new Set(ids as string[]);
+}
+
+function isArmRule(opts: Options, rule: { sessionId: string; turn: number }): boolean {
+  return opts.rulesArm !== "approved" || opts.approvedRules?.has(`${rule.sessionId}:${rule.turn}`) === true;
+}
+
 // The treatment: each correction the repo's cue detects in an earlier Session
 // of this project, saved as a `type: "rule"` Memory in the order it was typed.
-async function writeRules(baseUrl: string, session: ReplaySession, ingested: ReplaySession[]): Promise<number> {
+async function writeRules(opts: Options, baseUrl: string, session: ReplaySession, ingested: ReplaySession[]): Promise<number> {
   const rules = ingested
     .filter((s) => s.project === session.project)
     .flatMap(detectRules)
+    .filter((r) => isArmRule(opts, r))
     .sort((a, b) => a.at.localeCompare(b.at));
   for (const rule of rules) await post(baseUrl, "remember", { content: rule.text, type: "rule", project: session.project });
   return rules.length;
@@ -803,9 +823,9 @@ async function probeCheckpoints(
       const resolver: Resolver = { observations: new Map(), sessions: new Map() };
       if (!opts.startupOnly) for (const s of ingested) await recordIngested(sandbox.baseUrl, s, resolver);
       await recordExternal(sandbox.baseUrl, opts, session, resolver);
-      const written = opts.rulesArm === "corrections" ? await writeRules(sandbox.baseUrl, session, ingested) : undefined;
+      const written = opts.rulesArm !== "none" ? await writeRules(opts, sandbox.baseUrl, session, ingested) : undefined;
       const probes = await probeSession(sandbox.baseUrl, session, opts.maxPrompts, resolver, opts.queryArm, opts.startupOnly);
-      const rules = written === undefined ? {} : { rules: { written, ...pinnedRules(session, ingested, probes) } };
+      const rules = written === undefined ? {} : { rules: { written, ...pinnedRules(opts, session, ingested, probes) } };
       const base = {
         ...scoreSession(session, deriveAnswerKey(session, ingested), probes),
         ...rules,
