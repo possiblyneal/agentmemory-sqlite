@@ -35,7 +35,7 @@ index cee0bafa..1d7cafdd 100644
 
 ## 1. Source of the 4-or-fewer Sessions
 
-Live store copied read-only (`VACUUM INTO`) on 2026-12-04: 2,046 Observation buckets, 977 of them with 4 or fewer, which matches the ticket's 2,050 and 978. 1,503 of the buckets have a Session record and 528 of those have 4 or fewer; the figures below cover only those 528, since the prompt is read from the Session record. At least 219 (41%) of the 528 opened with a scripted prompt (first prompt starting `You are grading`, or `Reply with exactly`). The rest were not classified, so 41% is a lower bound over the 528, not an estimate for the 977.
+Live store copied read-only (`VACUUM INTO`) on 2026-12-04: 2,046 Observation buckets, 977 of them with 4 or fewer, which matches the ticket's 2,050 and 978. 1,503 of the buckets have a Session record and 528 of those have 4 or fewer; the figures below cover only those 528, since the trace enumerates Session records. At least 219 (41%) of the 528 opened with a scripted prompt (first prompt starting `You are grading`, or `Reply with exactly`). The rest were not classified, so 41% is a lower bound over the 528, not an estimate for the 977.
 
 ## 2. Decision-key arms on the frozen corpus
 
@@ -66,4 +66,4 @@ The keep rule needed session-start tokens lower and a decision-recall loss of at
 
 ## Reproduce
 
-The arms are `eval:arm --ref <main or candidate> --archive <checkpoints> --startup-only --capture-startup --root <frozen projects> --projects <the #612 list> --split dev --cap 1000 --min-turns 2 --max-prompts 40 --embeddings none` on instances 315 and 316 (README, Decision-key A/B arms). The trace and the live-copy probe read the Operator's private store; their scripts stayed under `tmp/` and are not kept.
+The arms are `eval:arm --ref <main or candidate> --label <name> --instance <315 or 316> --archive <checkpoints> --startup-only --capture-startup --root <frozen projects> --projects <the #612 list> --split dev --cap 1000 --min-turns 2 --max-prompts 40 --embeddings none` on instances 315 and 316 (README, Decision-key A/B arms). The trace and the live-copy probe read the Operator's private store; their scripts are not committed, and the probe was run by hand with `POST /agentmemory/context`.
