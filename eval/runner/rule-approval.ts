@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { detectRules } from "./correction-key.js";
 import { operatorInputs } from "./decision-inputs.js";
-import type { Complete } from "./decision-key.js";
+import { keyedSessionIds, readDecisionKey, type Complete } from "./decision-key.js";
 import { providerComplete } from "./decision-llm.js";
 import { appendDurable, readNdjson, writeJsonAtomic } from "./durable.js";
 import { loadSessions } from "./replay-load.js";
@@ -50,10 +50,18 @@ export function parseVerdicts(reply: string, count: number): boolean[] {
   return approved as boolean[];
 }
 
+const REVIEW_ATTEMPTS = 3;
+
 export async function review(candidates: Candidate[], complete: Complete): Promise<Verdict[]> {
   const prompt = candidates.map((c, i) => `[${i + 1}]${c.reply ? `\nAgent said: ${c.reply.slice(-600)}` : ""}\nOperator typed: ${c.text}`).join("\n\n");
-  const approved = parseVerdicts(await complete(REVIEW, prompt), candidates.length);
-  return candidates.map((c, i) => ({ id: c.id, approve: approved[i] }));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const approved = parseVerdicts(await complete(REVIEW, prompt), candidates.length);
+      return candidates.map((c, i) => ({ id: c.id, approve: approved[i] }));
+    } catch (err) {
+      if (attempt >= REVIEW_ATTEMPTS) throw err;
+    }
+  }
 }
 
 // A reviewer reads the typed text and decides; the reply is context, not read time.
@@ -69,15 +77,19 @@ async function main(): Promise<void> {
       root: { type: "string", default: join(homedir(), ".claude/projects") },
       cap: { type: "string", default: "40" },
       "min-turns": { type: "string", default: "2" },
+      key: { type: "string", default: join(CORRECTION_DIR, "correction-key.json") },
       out: { type: "string", default: join(CORRECTION_DIR, "approved-rules.json") },
     },
   });
   const projects = (values.projects ?? "").split(",").map((p) => p.trim()).filter(Boolean);
-  if (projects.length === 0) {
-    console.error("usage: eval:rule-approval --projects=<dir>,... [--root DIR] [--cap N] [--min-turns N] [--out FILE]");
+  const cap = Number(values.cap);
+  const minTurns = Number(values["min-turns"]);
+  if (projects.length === 0 || !Number.isInteger(cap) || cap < 1 || !Number.isInteger(minTurns) || minTurns < 1) {
+    console.error("usage: eval:rule-approval --projects=<dir>,... [--root DIR] [--cap N] [--min-turns N] [--key FILE] [--out FILE]");
     process.exit(2);
   }
-  const { sessions } = loadSessions({ projects, root: resolve(values.root as string), cap: Number(values.cap), minTurns: Number(values["min-turns"]) });
+  const key = readDecisionKey(resolve(values.key as string));
+  const { sessions } = loadSessions({ projects, root: resolve(values.root as string), cap, minTurns, include: keyedSessionIds(key) });
   const candidates: Candidate[] = sessions.flatMap((session) => {
     const replies = new Map(
       operatorInputs(readFileSync(session.sourcePath!, "utf8"), session, true).flatMap((i) => (i.kind === "typed" ? [[i.turn, i.reply ?? ""] as const] : [])),

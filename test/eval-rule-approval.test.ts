@@ -21,4 +21,12 @@ describe("rule approval review", () => {
   it("estimates review time from words read and one decision each", () => {
     expect(reviewSeconds([candidate("a:1", "one two three four")])).toBeCloseTo(4 / (238 / 60) + 3);
   });
+
+  it("retries a reply that skips a candidate, then gives up", async () => {
+    const replies = ['{"verdicts":[]}', '{"verdicts":[{"candidate":1,"approve":true}]}'];
+    expect(await review([candidate("a:1", "x")], async () => replies.shift()!)).toEqual([{ id: "a:1", approve: true }]);
+    let calls = 0;
+    await expect(review([candidate("a:1", "x")], async () => (calls++, '{"verdicts":[]}'))).rejects.toThrow("every candidate");
+    expect(calls).toBe(3);
+  });
 });
