@@ -252,6 +252,7 @@ export interface ContextBlock {
   tokens: number;
   recency: number;
   sources?: InjectedRef[];
+  withheld?: boolean;
 }
 
 export interface InjectedRef {

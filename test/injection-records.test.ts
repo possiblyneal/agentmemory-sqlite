@@ -59,7 +59,7 @@ describe("mem::context reports what it injected", () => {
     registerContextFunction(sdk as never, kv as never, 4000);
   });
 
-  it("lists every lesson, insight, summary and observation it rendered", async () => {
+  it("lists every lesson, summary and observation it rendered, and no withheld Insight", async () => {
     await kv.set(KV.lessons, "les_1", lesson("les_1", "/p"));
     await kv.set(KV.insights, "ins_1", insight("ins_1", "/p"));
     await seedSession(kv, "ses_sum", true);
@@ -70,12 +70,11 @@ describe("mem::context reports what it injected", () => {
     expect(result.injected).toEqual(
       expect.arrayContaining([
         { kind: "lesson", id: "les_1" },
-        { kind: "insight", id: "ins_1" },
         { kind: "summary", id: "ses_sum" },
         { kind: "observation", id: "obs_1", files: ["src/a.ts"] },
       ]),
     );
-    expect(result.injected).toHaveLength(4);
+    expect(result.injected).toHaveLength(3);
   });
 
   it("leaves out the sources of a block the budget dropped", async () => {

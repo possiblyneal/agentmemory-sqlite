@@ -21,4 +21,4 @@ The treatment saved 72 estimated tokens with no lost qualifier or change to the 
 
 ## Reproduction
 
-`npx tsx eval/runner/insight-render-dedup.ts` prints the paired result. `npx vitest run test/eval-insight-render-dedup.test.ts` verifies the fixture. The guarded prototype is built under `tmp/insight-render-dedup/`; production source is unchanged.
+Session start no longer renders Insights (#612), so the runner and its test were removed; check out `138b826a` to run them. There, `npx tsx eval/runner/insight-render-dedup.ts` prints the paired result. `npx vitest run test/eval-insight-render-dedup.test.ts` verifies the fixture. The guarded prototype is built under `tmp/insight-render-dedup/`; production source is unchanged.

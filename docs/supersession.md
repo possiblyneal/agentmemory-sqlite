@@ -15,7 +15,7 @@ Surfaces: **search** is `mem::smart-search` (also what `memory_smart_search` ret
 | Memory | stale hidden for a near-restatement (T1); stale hidden when `mem::evolve` replaced it (T5); stale demoted when a contradiction shares at least two terms (T3) | not reachable (T7) | stale hidden for a near-restatement (T2); stale hidden when `mem::evolve` replaced it (T6); stale demoted when a contradiction shares at least two terms, admitted from below the relevance floor (T4) |
 | Semantic Fact | unkeyed: stale capped behind the newer fact (T8); keyed: stale hidden (T8k) | unkeyed: stale demoted by the recency factor (T9); keyed: stale hidden (T9k) | not reachable (T10) |
 | Lesson | stale hidden: a near-twin re-save takes its place (T11) | stale hidden: a near-twin re-save takes its place (T12, T12r); a pair stored before that is capped behind the newer Lesson (T12p) | stale capped behind the newer Lesson before the one Lesson is chosen (T10l) |
-| Insight | stale demoted when it shares the newer one's title (T13) | stale demoted, newer Insight first (T14) | not reachable (T10) |
+| Insight | stale demoted when it shares the newer one's title (T13) | not reachable (T14) | not reachable (T10) |
 | Session Summary decision | not reachable (T15) | stale demoted when summaries were written in work order (T17); newest work first even when summarized earlier (T18) | stale demoted, newest Session first (T16); stale demoted behind a newer Memory (T19) |
 | Observation | stale demoted by the recency factor (T20, T21); stale capped below the newer near-twin of its own project (T21b, T21c) | stale demoted, newer Session first (T24) | stale capped below the newer near-twin (T22); stale demoted when equal (T23) |
 
@@ -44,7 +44,7 @@ one is first. "Ranked first" means the stale record leads, or is the only one re
 | T12r | Lesson saved just after a more-reinforced one: session start lists the newer wording in place of the contradicted one | passes |
 | T12p | Lesson pair stored before near-twin re-saves merged: session start lists the newer Lesson ahead of the contradicted one | passes |
 | T13 | Insight: smart-search returns the newer Insight ahead of the contradicted one | passes |
-| T14 | Insight: session start lists the newer Insight ahead of the contradicted one | passes |
+| T14 | Insight: session start gives no Insight, so a contradicted one cannot appear | passes |
 | T15 | Session Summary decision: smart-search never returns a Session Summary decision on its own | passes |
 | T16 | Session Summary decision: prompt-submit gives the newer Session's decisions ahead of the older one's | passes |
 | T17 | Session Summary decision: session start lists the Session whose work is newer first when summaries were written in work order | passes |
@@ -136,8 +136,8 @@ relevance under the same cap (`searchLessons()`), so a stale near-twin cannot ta
 
 **Insights.** Written by `mem::reflect` from concept clusters. The reflect prompt lists the cluster's
 existing Insights, and the model may answer one as `reinforces="<id>"`, which reinforces that Insight
-instead of writing a row (#271); a contradiction is not detected. Search ranks like Lessons, but `mem::insight-search` gives Insights of one project and title the same slots in newest-first order (by `lastReinforcedAt`, else `createdAt`), so a restated claim leads; a contradiction under a different title is not detected (T13). Session start picks the top 5 by
-confidence and lists them newest `createdAt` first (T14).
+instead of writing a row (#271); a contradiction is not detected. Search ranks like Lessons, but `mem::insight-search` gives Insights of one project and title the same slots in newest-first order (by `lastReinforcedAt`, else `createdAt`), so a restated claim leads; a contradiction under a different title is not detected (T13). Session start renders no Insight: it
+withholds the block and leaves its budget unspent (#612, T14).
 
 **Session Summary decisions.** Prompt submit renders covered Sessions newest first by
 `lastObservationAt`, under a header saying the newer of two conflicting rules holds, and adds a

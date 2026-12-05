@@ -278,12 +278,13 @@ export function registerContextFunction(
           const t = new Date(i.lastReinforcedAt || i.updatedAt).getTime();
           return t > acc ? t : acc;
         }, 0);
+        // Withheld, not dropped: its budget stays unspent so the cut is real (#612).
         blocks.push({
           type: "memory",
           content: insightsContent,
           tokens: estimateTokens(insightsContent),
           recency: mostRecent,
-          sources: relevantInsights.map((i) => ({ kind: "insight" as const, id: i.id })),
+          withheld: true,
         });
       }
 
@@ -393,6 +394,7 @@ export function registerContextFunction(
       blocks.push(...pinnedFirst, ...rest);
 
       let usedTokens = 0;
+      let withheldTokens = 0;
       const selected: string[] = [];
       const injected: InjectedRef[] = [];
       const header = `<agentmemory-context project="${escapeXmlAttr(data.project)}">\n${CONTEXT_PREFACE}`;
@@ -413,8 +415,12 @@ export function registerContextFunction(
           usedTokens += estimateTokens(truncated);
           continue;
         }
-        selected.push(block.content);
         usedTokens += block.tokens;
+        if (block.withheld) {
+          withheldTokens += block.tokens;
+          continue;
+        }
+        selected.push(block.content);
         if (block.sources) injected.push(...block.sources);
       }
 
@@ -430,12 +436,13 @@ export function registerContextFunction(
         return { context: "", blocks: 0, tokens: 0, injected };
       }
 
+      const renderedTokens = usedTokens - withheldTokens;
       const result = `${header}\n${selected.map(neutralizeClosingTag).join("\n\n")}\n${footer}`;
       logger.info("Context generated", {
         blocks: selected.length,
-        tokens: usedTokens,
+        tokens: renderedTokens,
       });
-      return { context: result, blocks: selected.length, tokens: usedTokens, injected };
+      return { context: result, blocks: selected.length, tokens: renderedTokens, injected };
     },
   );
 }

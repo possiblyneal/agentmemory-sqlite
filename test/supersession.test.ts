@@ -378,8 +378,10 @@ describe("supersession: Insight", () => {
     expect(insights[0].insightId).toBe("ins_fresh");
   });
 
-  it("session start lists the newer Insight ahead of the contradicted one", async () => {
-    expect(ranksBefore(await sessionStart(), FRESH, STALE)).toBe(true);
+  it("session start gives no Insight, so a contradicted one cannot appear", async () => {
+    const context = await sessionStart();
+    expect(context).not.toContain(STALE);
+    expect(context).not.toContain(FRESH);
   });
 });
 
