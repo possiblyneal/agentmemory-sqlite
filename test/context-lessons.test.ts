@@ -31,7 +31,7 @@ type ContextHandler = (data: {
   sessionId: string;
   project: string;
   budget?: number;
-}) => Promise<{ context: string; blocks: number; tokens: number }>;
+}) => Promise<{ context: string; blocks: number; tokens: number; injected: Array<{ kind: string }> }>;
 
 function wireContext(kv: ReturnType<typeof mockKV>, budget = 4000) {
   let handler: ContextHandler | undefined;
@@ -286,36 +286,54 @@ describe("mem::context — insights auto-injection (upstream PR #615)", () => {
     });
   }
 
-  it("injects only this project's Insights, not global, another project's or deleted ones", async () => {
+  async function seedOlderSummary() {
+    await kv.set(KV.sessions, "ses_old", {
+      id: "ses_old",
+      project: "/proj",
+      cwd: "/proj",
+      startedAt: "2025-01-01T00:00:00Z",
+      status: "completed",
+      observationCount: 1,
+    });
+    await kv.set(KV.summaries, "ses_old", {
+      sessionId: "ses_old",
+      project: "/proj",
+      createdAt: "2025-01-01T01:00:00Z",
+      lastObservationAt: "2025-01-01T00:30:00Z",
+      title: "Older work",
+      narrative: "Chose tabs for indentation. ".repeat(20),
+      keyDecisions: ["Indent with tabs"],
+      filesModified: ["src/a.ts"],
+      concepts: [],
+      observationCount: 1,
+    });
+  }
+
+  it("withholds the Insights block: nothing rendered, injected or counted (#612)", async () => {
     await seedInsight("ours", { project: "/proj" });
-    await seedInsight("global");
+    await seedOlderSummary();
+
+    const withInsight = await handler({ sessionId: "ses_i", project: "/proj" });
+    await kv.delete(KV.insights, "ours");
+    const without = await handler({ sessionId: "ses_i", project: "/proj" });
+
+    expect(withInsight.context).not.toContain("## Insights");
+    expect(withInsight.context).not.toContain("content-ours");
+    expect(withInsight.injected.some((ref) => ref.kind === "insight")).toBe(false);
+    expect(withInsight).toEqual(without);
+  });
+
+  it("leaves this project's Insights' budget unspent instead of giving it to an older block", async () => {
+    await seedOlderSummary();
+    const fullTokens = (await handler({ sessionId: "ses_i", project: "/proj" })).tokens;
+    const tight = wireContext(kv, fullTokens);
     await seedInsight("theirs", { project: "/other" });
     await seedInsight("gone", { project: "/proj", deleted: true });
 
-    const result = await handler({ sessionId: "ses_i", project: "/proj" });
+    expect((await tight({ sessionId: "ses_i", project: "/proj" })).context).toContain("Older work");
 
-    expect(result.context).toContain("## Insights");
-    expect(result.context).toContain("title-ours: content-ours");
-    expect(result.context).not.toContain("content-global");
-    expect(result.context).not.toContain("content-theirs");
-    expect(result.context).not.toContain("content-gone");
-  });
-
-  it("keeps the five most confident Insights and lists them newest first", async () => {
-    for (let i = 0; i < 5; i++) {
-      await seedInsight(`ins${i}`, { project: "/proj", confidence: 0.9 - i / 100, createdAt: `2026-03-0${i + 1}T00:00:00Z` });
-    }
-    await seedInsight("weak", { project: "/proj", confidence: 0.1, createdAt: "2026-04-01T00:00:00Z" });
-
-    const { context } = await handler({ sessionId: "ses_i", project: "/proj" });
-
-    expect(context).not.toContain("content-weak");
-    const at = (i: number) => context.indexOf(`content-ins${i}`);
-    expect(at(4)).toBeGreaterThan(-1);
-    expect(at(4)).toBeLessThan(at(3));
-    expect(at(3)).toBeLessThan(at(2));
-    expect(at(2)).toBeLessThan(at(1));
-    expect(at(1)).toBeLessThan(at(0));
+    await seedInsight("ours", { project: "/proj" });
+    expect((await tight({ sessionId: "ses_i", project: "/proj" })).context).toBe("");
   });
 });
 
