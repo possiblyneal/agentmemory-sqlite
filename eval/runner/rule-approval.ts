@@ -1,0 +1,113 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { detectRules } from "./correction-key.js";
+import { operatorInputs } from "./decision-inputs.js";
+import type { Complete } from "./decision-key.js";
+import { providerComplete } from "./decision-llm.js";
+import { appendDurable, readNdjson, writeJsonAtomic } from "./durable.js";
+import { loadSessions } from "./replay-load.js";
+
+// The review of the detector's candidates, standing in for the Operator: it
+// sees each typed turn and the Agent reply before it, never the correction key.
+const REVIEW = `You review candidate standing rules for a coding Agent. Each candidate is something its Operator typed, shown with what the Agent had just said.
+Approve a candidate only when the Operator states or implies a rule that must keep holding in later, different work in the same project (do this, never that), and the typed text alone is enough to apply it.
+Reject new task requests, questions, status remarks, and fixes about only the one thing just produced.
+Reply with JSON only: {"verdicts":[{"candidate":<number>,"approve":true|false}]}, one entry per candidate.`;
+
+const CORRECTION_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../tmp/eval-corrections");
+const READ_WORDS_PER_SECOND = 238 / 60;
+const DECIDE_SECONDS = 3;
+const BATCH = 8;
+
+export interface Candidate {
+  id: string;
+  project: string;
+  at: string;
+  text: string;
+  reply: string;
+}
+
+export interface Verdict {
+  id: string;
+  approve: boolean;
+}
+
+export function parseVerdicts(reply: string, count: number): boolean[] {
+  const start = reply.indexOf("{");
+  const end = reply.lastIndexOf("}");
+  if (start < 0 || end < start) throw new Error("reply holds no JSON object");
+  const rows = (JSON.parse(reply.slice(start, end + 1)) as { verdicts?: { candidate?: unknown; approve?: unknown }[] }).verdicts ?? [];
+  const approved = new Array<boolean | undefined>(count).fill(undefined);
+  for (const row of rows) {
+    const n = Number(row.candidate);
+    if (!Number.isInteger(n) || n < 1 || n > count || typeof row.approve !== "boolean") continue;
+    approved[n - 1] = row.approve;
+  }
+  if (approved.some((a) => a === undefined)) throw new Error("reply does not judge every candidate");
+  return approved as boolean[];
+}
+
+export async function review(candidates: Candidate[], complete: Complete): Promise<Verdict[]> {
+  const prompt = candidates.map((c, i) => `[${i + 1}]${c.reply ? `\nAgent said: ${c.reply.slice(-600)}` : ""}\nOperator typed: ${c.text}`).join("\n\n");
+  const approved = parseVerdicts(await complete(REVIEW, prompt), candidates.length);
+  return candidates.map((c, i) => ({ id: c.id, approve: approved[i] }));
+}
+
+// A reviewer reads the typed text and decides; the reply is context, not read time.
+export function reviewSeconds(candidates: Pick<Candidate, "text">[]): number {
+  const words = candidates.reduce((n, c) => n + c.text.split(/\s+/).filter(Boolean).length, 0);
+  return words / READ_WORDS_PER_SECOND + candidates.length * DECIDE_SECONDS;
+}
+
+async function main(): Promise<void> {
+  const { values } = parseArgs({
+    options: {
+      projects: { type: "string" },
+      root: { type: "string", default: join(homedir(), ".claude/projects") },
+      cap: { type: "string", default: "40" },
+      "min-turns": { type: "string", default: "2" },
+      out: { type: "string", default: join(CORRECTION_DIR, "approved-rules.json") },
+    },
+  });
+  const projects = (values.projects ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+  if (projects.length === 0) {
+    console.error("usage: eval:rule-approval --projects=<dir>,... [--root DIR] [--cap N] [--min-turns N] [--out FILE]");
+    process.exit(2);
+  }
+  const { sessions } = loadSessions({ projects, root: resolve(values.root as string), cap: Number(values.cap), minTurns: Number(values["min-turns"]) });
+  const candidates: Candidate[] = sessions.flatMap((session) => {
+    const replies = new Map(
+      operatorInputs(readFileSync(session.sourcePath!, "utf8"), session, true).flatMap((i) => (i.kind === "typed" ? [[i.turn, i.reply ?? ""] as const] : [])),
+    );
+    return detectRules(session).map((r) => ({ id: `${r.sessionId}:${r.turn}`, project: r.project, at: r.at, text: r.text, reply: replies.get(r.turn) ?? "" }));
+  });
+  const out = resolve(values.out as string);
+  const ledger = `${out}.verdicts.ndjson`;
+  const done = new Map(readNdjson<Verdict>(ledger).rows.map((v) => [v.id, v.approve]));
+  const todo = candidates.filter((c) => !done.has(c.id));
+  const complete = providerComplete();
+  for (let i = 0; i < todo.length; i += BATCH) {
+    for (const verdict of await review(todo.slice(i, i + BATCH), complete)) {
+      done.set(verdict.id, verdict.approve);
+      appendDurable(ledger, verdict);
+    }
+    console.log(`reviewed ${Math.min(i + BATCH, todo.length)}/${todo.length}`);
+  }
+  const approved = candidates.filter((c) => done.get(c.id) === true);
+  writeJsonAtomic(out, approved.map((c) => c.id));
+  const seconds = reviewSeconds(candidates);
+  console.log(
+    `${candidates.length} candidates, ${approved.length} approved; estimated review ${Math.round(seconds)} s ` +
+      `(${READ_WORDS_PER_SECOND * 60} words/min plus ${DECIDE_SECONDS} s per candidate; an estimate, not a timed Operator review); wrote ${out}`,
+  );
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

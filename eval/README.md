@@ -386,10 +386,11 @@ Tested in `test/eval-resume-probe.test.ts` and `test/eval-resume-restated.test.t
 
 - `eval:replay --key <file>` scores against that key instead of the default decision key.
 - `eval:replay --from-checkpoints <dir> --rules-arm none|corrections` writes, before each Session, a `type: "rule"` Memory for every `isCorrection` typed turn from earlier Sessions of the same project (`corrections`); each score then carries `rules: { written, pinned, blockChars }`.
+- `eval:replay --rules-arm approved --approved-rules <file>` pins only the detected corrections whose `<sessionId>:<turn>` is in that JSON array (#646). `npm run eval:rule-approval` (`runner/rule-approval.ts`) writes the array: a blind LLM reviewer, in batches of 8, accepts or rejects each candidate as a stand-in for the Operator, and `approved-rules.json.verdicts.ndjson` keeps every verdict. Its review-time figure is an estimate from words read and a fixed decision time, not a timed review.
 - `npx tsx eval/runner/correction-report.ts --projects=<dir>,... --key FILE --treatment <probe dir>` audits the pinned rules: how many the key supports, how many are unsupported or stale, detected rules per Operator-week and the largest Rules-block share of the budget (`ruleAudit`).
 - Compare arms with `npm run eval:compare`. Scorecard: `docs/benchmarks/2026-11-30-corrections-as-rules.md`.
 
-Tested in `test/eval-correction-key.test.ts`.
+Tested in `test/eval-correction-key.test.ts` and `test/eval-rule-approval.test.ts`.
 
 ### Exact-decision control (#596)
 
