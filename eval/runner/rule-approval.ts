@@ -1,14 +1,14 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { detectRules } from "./correction-key.js";
 import { operatorInputs } from "./decision-inputs.js";
-import { keyedSessionIds, readDecisionKey, type Complete } from "./decision-key.js";
+import { keyedSessionIds, readDecisionKey, type Complete, type DecisionKey } from "./decision-key.js";
 import { providerComplete } from "./decision-llm.js";
 import { appendDurable, readNdjson, writeJsonAtomic } from "./durable.js";
-import { loadSessions } from "./replay-load.js";
+import { loadSessions, type LoadOptions } from "./replay-load.js";
 
 // The review of the detector's candidates, standing in for the Operator: it
 // sees each typed turn and the Agent reply before it, never the correction key.
@@ -55,8 +55,9 @@ const REVIEW_ATTEMPTS = 3;
 export async function review(candidates: Candidate[], complete: Complete): Promise<Verdict[]> {
   const prompt = candidates.map((c, i) => `[${i + 1}]${c.reply ? `\nAgent said: ${c.reply.slice(-600)}` : ""}\nOperator typed: ${c.text}`).join("\n\n");
   for (let attempt = 1; ; attempt++) {
+    const reply = await complete(REVIEW, prompt);
     try {
-      const approved = parseVerdicts(await complete(REVIEW, prompt), candidates.length);
+      const approved = parseVerdicts(reply, candidates.length);
       return candidates.map((c, i) => ({ id: c.id, approve: approved[i] }));
     } catch (err) {
       if (attempt >= REVIEW_ATTEMPTS) throw err;
@@ -68,6 +69,12 @@ export async function review(candidates: Candidate[], complete: Complete): Promi
 export function reviewSeconds(candidates: Pick<Candidate, "text">[]): number {
   const words = candidates.reduce((n, c) => n + c.text.split(/\s+/).filter(Boolean).length, 0);
   return words / READ_WORDS_PER_SECOND + candidates.length * DECIDE_SECONDS;
+}
+
+// The probe force-loads every Session the key names; the reviewed candidates must come from the same set.
+export function selectionOptions(cap: number, minTurns: number, key: DecisionKey): Pick<LoadOptions, "cap" | "minTurns" | "include"> | null {
+  if (!Number.isInteger(cap) || cap < 1 || !Number.isInteger(minTurns) || minTurns < 1) return null;
+  return { cap, minTurns, include: keyedSessionIds(key) };
 }
 
 async function main(): Promise<void> {
@@ -82,14 +89,18 @@ async function main(): Promise<void> {
     },
   });
   const projects = (values.projects ?? "").split(",").map((p) => p.trim()).filter(Boolean);
-  const cap = Number(values.cap);
-  const minTurns = Number(values["min-turns"]);
-  if (projects.length === 0 || !Number.isInteger(cap) || cap < 1 || !Number.isInteger(minTurns) || minTurns < 1) {
+  const keyPath = resolve(values.key as string);
+  if (!existsSync(keyPath)) {
+    console.error(`no correction key at ${keyPath}; run \`npm run eval:correction-key -- --projects=...\` first`);
+    process.exit(2);
+  }
+  const key = readDecisionKey(keyPath);
+  const selection = selectionOptions(Number(values.cap), Number(values["min-turns"]), key);
+  if (projects.length === 0 || !selection) {
     console.error("usage: eval:rule-approval --projects=<dir>,... [--root DIR] [--cap N] [--min-turns N] [--key FILE] [--out FILE]");
     process.exit(2);
   }
-  const key = readDecisionKey(resolve(values.key as string));
-  const { sessions } = loadSessions({ projects, root: resolve(values.root as string), cap, minTurns, include: keyedSessionIds(key) });
+  const { sessions } = loadSessions({ projects, root: resolve(values.root as string), ...selection });
   const candidates: Candidate[] = sessions.flatMap((session) => {
     const replies = new Map(
       operatorInputs(readFileSync(session.sourcePath!, "utf8"), session, true).flatMap((i) => (i.kind === "typed" ? [[i.turn, i.reply ?? ""] as const] : [])),

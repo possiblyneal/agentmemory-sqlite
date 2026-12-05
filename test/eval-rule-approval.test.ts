@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { parseVerdicts, review, reviewSeconds } from "../eval/runner/rule-approval.js";
+import type { DecisionKey } from "../eval/runner/decision-key.js";
+import { parseVerdicts, review, reviewSeconds, selectionOptions } from "../eval/runner/rule-approval.js";
 
 const candidate = (id: string, text: string) => ({ id, project: "p", at: "2026-01-01T00:00:00Z", text, reply: "" });
 
@@ -28,5 +29,18 @@ describe("rule approval review", () => {
     let calls = 0;
     await expect(review([candidate("a:1", "x")], async () => (calls++, '{"verdicts":[]}'))).rejects.toThrow("every candidate");
     expect(calls).toBe(3);
+  });
+
+  it("keeps the key's Sessions past the cap and rejects a bad cap or min-turns", () => {
+    const key = { decisions: [{ id: "d1", sessionId: "origin" }], expected: [{ sessionId: "probe", decisionIds: ["d1"] }] } as unknown as DecisionKey;
+    expect([...selectionOptions(40, 2, key)!.include!].sort()).toEqual(["origin", "probe"]);
+    expect(selectionOptions(Number("4o"), 2, key)).toBeNull();
+    expect(selectionOptions(40, 0, key)).toBeNull();
+  });
+
+  it("does not retry a provider error", async () => {
+    let calls = 0;
+    await expect(review([candidate("a:1", "x")], async () => { calls++; throw new Error("down"); })).rejects.toThrow("down");
+    expect(calls).toBe(1);
   });
 });
