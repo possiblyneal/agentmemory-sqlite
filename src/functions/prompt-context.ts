@@ -9,6 +9,7 @@ import { isTersePrompt, MAX_REPLY_QUERY_CHARS } from "../utils/terse-prompt.js";
 import { getPromptRerankConfig } from "../config.js";
 import { lessonToObservation } from "../state/memory-utils.js";
 import { gateByRelevance } from "./prompt-rerank.js";
+import { noteTrace } from "./receipts.js";
 import { searchLessons } from "./lessons.js";
 import { injectedInSession, refKey, withFiles } from "./injections.js";
 import { newerAboveShadowed, shadowedMemoryIds } from "./memory-shadow.js";
@@ -310,9 +311,18 @@ export function registerPromptContextFunction(sdk: ISdk, kv: StateKV): void {
       const leftOut = earlier.filter(
         (r): r is NarratedHit => !!r.observation.narrative && !passedIds.has(r.observation.id),
       );
+      const traceFor = (injected: InjectedRef[]) =>
+        noteTrace(data.sessionId, {
+          query: prompt,
+          candidates: earlier.map((r) => r.observation.id),
+          pool: pool.map(({ hit }) => hit.observation.id),
+          passed: [...passedIds],
+          injected: injected.map(refKey),
+        });
       const gated = await withShadowingMemories(kv, passed, leftOut, seen);
       const chosen = distinctUnits(await withCoveringSummaries(kv, gated)).slice(0, MAX_RESULTS);
       if (chosen.length === 0) {
+        traceFor([]);
         return gate && pool.length > 0 && passed.length === 0 ? { ...EMPTY, gateRejected: true } : EMPTY;
       }
 
@@ -324,6 +334,7 @@ export function registerPromptContextFunction(sdk: ISdk, kv: StateKV): void {
         data.project,
       );
       const { lines, injected } = renderWithSessionDecisions(withAmendments);
+      traceFor(injected);
       const context = `<agentmemory-relevant-context>\n${lines.join("\n")}\n</agentmemory-relevant-context>`;
 
       logger.info("Prompt context built", {

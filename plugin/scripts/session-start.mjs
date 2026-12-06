@@ -2,8 +2,10 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { execSync } from "node:child_process";
+import { execFile, execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { rm, stat } from "node:fs/promises";
+import { promisify } from "node:util";
 //#region src/hooks/_env.ts
 function parseEnvFile(content) {
 	const vars = {};
@@ -195,6 +197,149 @@ function recordMissedInjection(hook, reason) {
 	} catch {}
 }
 //#endregion
+//#region src/hooks/_receipt.ts
+const run = promisify(execFile);
+const RECEIPT_FLAG = "--agentmemory-receipt";
+const GIT_TIMEOUT_MS = 1e4;
+const WORKER_DEADLINE_MS = 3e4;
+function receiptsRequested() {
+	return process.env["AGENTMEMORY_RECEIPTS"] === "true";
+}
+function isReceiptWorker() {
+	return process.argv.includes(RECEIPT_FLAG);
+}
+async function git(cwd, args, env = {}) {
+	const { stdout } = await run("git", args, {
+		cwd,
+		env: {
+			...process.env,
+			...env
+		},
+		timeout: GIT_TIMEOUT_MS,
+		maxBuffer: 16 * 1024 * 1024
+	});
+	return stdout.trim();
+}
+async function optional(cwd, args) {
+	return git(cwd, args).catch(() => null);
+}
+async function pinCheckout(cwd, sessionId, at) {
+	const root = await optional(cwd, ["rev-parse", "--show-toplevel"]);
+	if (!root) return { repo: false };
+	const gitDir = await optional(root, ["rev-parse", "--absolute-git-dir"]);
+	if (!gitDir) return {
+		repo: true,
+		error: "no git dir"
+	};
+	const index = join(gitDir, `agentmemory-receipt-index-${process.pid}`);
+	const env = {
+		GIT_INDEX_FILE: index,
+		GIT_AUTHOR_NAME: "agentmemory",
+		GIT_AUTHOR_EMAIL: "receipt@agentmemory.invalid",
+		GIT_COMMITTER_NAME: "agentmemory",
+		GIT_COMMITTER_EMAIL: "receipt@agentmemory.invalid"
+	};
+	try {
+		const head = await optional(root, [
+			"rev-parse",
+			"--verify",
+			"HEAD^{commit}"
+		]);
+		const branch = await optional(root, [
+			"symbolic-ref",
+			"--short",
+			"-q",
+			"HEAD"
+		]);
+		if (head) await git(root, ["read-tree", head], env);
+		await git(root, ["add", "-A"], env);
+		const tree = await git(root, ["write-tree"], env);
+		const dirty = tree !== (head ? await git(root, ["rev-parse", `${head}^{tree}`]) : null);
+		const commit = dirty || !head ? await git(root, [
+			"commit-tree",
+			tree,
+			...head ? ["-p", head] : [],
+			"-m",
+			"agentmemory receipt"
+		], env) : head;
+		const ref = `refs/agentmemory/receipts/${sessionId.replace(/[^A-Za-z0-9._-]/g, "_")}/${at}`;
+		await git(root, [
+			"update-ref",
+			ref,
+			commit
+		]);
+		return {
+			repo: true,
+			root,
+			head,
+			branch,
+			dirty,
+			commit,
+			ref
+		};
+	} catch (err) {
+		return {
+			repo: true,
+			error: err instanceof Error ? err.message.slice(0, 200) : "git failed"
+		};
+	} finally {
+		await rm(index, { force: true });
+	}
+}
+function scheduleReceipt(request) {
+	if (!receiptsRequested()) return;
+	try {
+		const child = spawn(process.execPath, [process.argv[1], RECEIPT_FLAG], {
+			detached: true,
+			stdio: [
+				"pipe",
+				"ignore",
+				"ignore"
+			]
+		});
+		child.on("error", () => {});
+		child.stdin?.on("error", () => {});
+		child.stdin?.end(JSON.stringify(request));
+		child.unref();
+	} catch {}
+}
+async function readStdin() {
+	let input = "";
+	for await (const chunk of process.stdin) input += chunk;
+	return input;
+}
+async function runReceiptWorker() {
+	setTimeout(() => process.exit(0), WORKER_DEADLINE_MS).unref();
+	let request;
+	try {
+		request = JSON.parse(await readStdin());
+	} catch {
+		return;
+	}
+	const baseUrl = process.env["AGENTMEMORY_URL"] || "http://localhost:3111";
+	const secret = process.env["AGENTMEMORY_SECRET"] || "";
+	const transcript = request.transcriptPath ? await stat(request.transcriptPath).then((s) => ({
+		path: request.transcriptPath,
+		bytes: s.size
+	}), () => void 0) : void 0;
+	const checkout = await pinCheckout(request.cwd, request.sessionId, Date.now());
+	await fetch(`${baseUrl}/agentmemory/receipt`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			...secret && { Authorization: `Bearer ${secret}` }
+		},
+		body: JSON.stringify({
+			sessionId: request.sessionId,
+			project: request.project,
+			event: request.event,
+			checkout,
+			...transcript && { transcript }
+		}),
+		signal: AbortSignal.timeout(1e4)
+	}).catch(() => {});
+}
+//#endregion
 //#region src/hooks/session-start.ts
 hydrateHookEnv();
 const INJECT_CONTEXT = process.env["AGENTMEMORY_INJECT_CONTEXT"] === "true";
@@ -214,6 +359,7 @@ function contextPayload(data, context) {
 	return context;
 }
 async function main() {
+	if (isReceiptWorker()) return runReceiptWorker();
 	let input = "";
 	for await (const chunk of process.stdin) input += chunk;
 	let data;
@@ -228,6 +374,13 @@ async function main() {
 	const sessionId = data.session_id || `ses_${Date.now().toString(36)}`;
 	const cwd = hookCwd(data) || process.cwd();
 	const project = resolveProject(cwd);
+	scheduleReceipt({
+		sessionId,
+		project,
+		event: "session-start",
+		cwd,
+		transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : void 0
+	});
 	const url = `${REST_URL}/agentmemory/session/start`;
 	const init = {
 		method: "POST",

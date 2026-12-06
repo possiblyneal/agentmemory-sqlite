@@ -4,6 +4,8 @@ import { shouldSkipSession } from "./sdk-guard.js";
 import { resolveProject, hookCwd } from "./_project.js";
 import { INJECT_TIMEOUT_MS, recordMissedInjection, missReason } from "./_missed-injection.js";
 
+import { isReceiptWorker, runReceiptWorker, scheduleReceipt } from "./_receipt.js";
+
 hydrateHookEnv();
 
 // Session-start hook.
@@ -43,6 +45,7 @@ function contextPayload(data: Record<string, unknown>, context: string): string 
 }
 
 async function main() {
+  if (isReceiptWorker()) return runReceiptWorker();
   let input = "";
   for await (const chunk of process.stdin) {
     input += chunk;
@@ -66,6 +69,8 @@ async function main() {
     `ses_${Date.now().toString(36)}`;
   const cwd = hookCwd(data) || process.cwd();
   const project = resolveProject(cwd);
+
+  scheduleReceipt({ sessionId, project, event: "session-start", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
 
   const url = `${REST_URL}/agentmemory/session/start`;
   const init: RequestInit = {

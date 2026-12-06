@@ -4,6 +4,7 @@ import { shouldSkipSession } from "./sdk-guard.js";
 import { resolveProject, hookCwd } from "./_project.js";
 import { INJECT_TIMEOUT_MS, recordMissedInjection, missReason } from "./_missed-injection.js";
 import { lastAgentReply, withinDeadline } from "./_last-reply.js";
+import { isReceiptWorker, runReceiptWorker, scheduleReceipt } from "./_receipt.js";
 import { isTersePrompt } from "../utils/terse-prompt.js";
 
 hydrateHookEnv();
@@ -19,6 +20,7 @@ function authHeaders(): Record<string, string> {
 }
 
 async function main() {
+  if (isReceiptWorker()) return runReceiptWorker();
   let input = "";
   for await (const chunk of process.stdin) {
     input += chunk;
@@ -61,6 +63,9 @@ async function main() {
     }),
     signal: AbortSignal.timeout(3000),
   }).catch(() => {});
+  if (INJECT_CONTEXT && data.hook_event_name === "UserPromptSubmit" && !data.agent_id) {
+    scheduleReceipt({ sessionId, project, event: "prompt-submit", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
+  }
   setTimeout(() => process.exit(0), 500).unref();
 }
 
