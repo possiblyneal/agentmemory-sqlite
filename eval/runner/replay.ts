@@ -801,6 +801,13 @@ async function probeCheckpoints(
   let bytesEnd = 0;
   let bytesBeforePass = 0;
   const pass = opts.maintenance;
+  // Fail before any sandbox starts, not at the first checkpoint whose Sessions the review missed.
+  if (opts.rulesArm === "approved") {
+    for (const c of checkpoints) {
+      const project = find(c.sessionId).project;
+      assertReviewed(c.ingested.map(find).filter((s) => s.project === project).flatMap(detectRules), opts.reviewedRules ?? new Set());
+    }
+  }
   for (const [i, checkpoint] of checkpoints.entries()) {
     if (probed.has(checkpoint.sessionId)) continue;
     const session = find(checkpoint.sessionId);

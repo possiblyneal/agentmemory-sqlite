@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,9 +71,18 @@ export function reviewSeconds(candidates: Pick<Candidate, "text">[]): number {
   return words / READ_WORDS_PER_SECOND + candidates.length * DECIDE_SECONDS;
 }
 
-// Every candidate id the review has judged, approved or not: the ledger beside the approved file.
+// The candidate ids of the approval run that wrote `approvedPath`, approved or not. The verdict ledger
+// accumulates across runs, so it cannot say which selection the approved file came from.
+export function reviewedPath(approvedPath: string): string {
+  return `${approvedPath}.reviewed.json`;
+}
+
 export function readReviewedIds(approvedPath: string): ReadonlySet<string> {
-  return new Set(readNdjson<Verdict>(`${approvedPath}.verdicts.ndjson`).rows.map((v) => v.id));
+  const path = reviewedPath(approvedPath);
+  if (!existsSync(path)) throw new Error(`${path} is missing: rerun eval:rule-approval for the approved file ${approvedPath}`);
+  const ids: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new Error(`${path} must be a JSON array of "<sessionId>:<turn>" strings`);
+  return new Set(ids as string[]);
 }
 
 // A detected rule the review never saw is neither approved nor rejected; the arm must not guess.
@@ -135,7 +144,9 @@ async function main(): Promise<void> {
     console.log(`reviewed ${Math.min(i + BATCH, todo.length)}/${todo.length}`);
   }
   const approved = candidates.filter((c) => done.get(c.id) === true);
+  rmSync(reviewedPath(out), { force: true });
   writeJsonAtomic(out, approved.map((c) => c.id));
+  writeJsonAtomic(reviewedPath(out), candidates.map((c) => c.id));
   const seconds = reviewSeconds(candidates);
   console.log(
     `${candidates.length} candidates, ${approved.length} approved; estimated review ${Math.round(seconds)} s ` +
