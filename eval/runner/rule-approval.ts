@@ -71,6 +71,21 @@ export function reviewSeconds(candidates: Pick<Candidate, "text">[]): number {
   return words / READ_WORDS_PER_SECOND + candidates.length * DECIDE_SECONDS;
 }
 
+// Every candidate id the review has judged, approved or not: the ledger beside the approved file.
+export function readReviewedIds(approvedPath: string): ReadonlySet<string> {
+  return new Set(readNdjson<Verdict>(`${approvedPath}.verdicts.ndjson`).rows.map((v) => v.id));
+}
+
+// A detected rule the review never saw is neither approved nor rejected; the arm must not guess.
+export function assertReviewed(rules: readonly { sessionId: string; turn: number }[], reviewed: ReadonlySet<string>): void {
+  const missing = [...new Set(rules.map((r) => `${r.sessionId}:${r.turn}`).filter((id) => !reviewed.has(id)))];
+  if (missing.length === 0) return;
+  throw new Error(
+    `${missing.length} detected rules were never reviewed (run eval:rule-approval with the same --projects, --cap, --min-turns and --key as this replay): ` +
+      `${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}`,
+  );
+}
+
 // The probe force-loads every Session the key names; the reviewed candidates must come from the same set.
 export function selectionOptions(cap: number, minTurns: number, key: DecisionKey): Pick<LoadOptions, "cap" | "minTurns" | "include"> | null {
   if (!Number.isInteger(cap) || cap < 1 || !Number.isInteger(minTurns) || minTurns < 1) return null;

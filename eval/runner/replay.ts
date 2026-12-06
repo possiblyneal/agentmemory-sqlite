@@ -29,6 +29,7 @@ import {
 import { daemonCall } from "./daemon-http.js";
 import { ingestExternal } from "./replay-external.js";
 import { itemsBefore, parseExternalArm, type ExternalCorpus, type ExternalSource } from "./external-text.js";
+import { assertReviewed, readReviewedIds } from "./rule-approval.js";
 import { appendDurable, readNdjson, startNdjson, writeFileAtomic, writeJsonAtomic } from "./durable.js";
 import { MANIFEST, openSavePass, saveCheckpoint, writeManifest, type Checkpoint, type SavePass } from "./replay-checkpoints.js";
 import { selectionOf } from "./replay-selection.js";
@@ -78,6 +79,7 @@ interface Options {
   keyPath?: string;
   rulesArm: "none" | "corrections" | "approved";
   approvedRules?: ReadonlySet<string>;
+  reviewedRules?: ReadonlySet<string>;
   attribute: boolean;
   saveCheckpoints: boolean;
   resume: boolean;
@@ -280,7 +282,10 @@ function parseOptions(): Options {
     ...(values["cached-decisions"] && { cachedDecisions: true }),
     keyPath: values.key ? resolve(values.key) : undefined,
     rulesArm,
-    ...(values["approved-rules"] && { approvedRules: readApprovedRules(resolve(values["approved-rules"])) }),
+    ...(values["approved-rules"] && {
+      approvedRules: readApprovedRules(resolve(values["approved-rules"])),
+      reviewedRules: readReviewedIds(resolve(values["approved-rules"])),
+    }),
     attribute: values.attribute === true,
     saveCheckpoints: values["save-checkpoints"] === true,
     resume: values.resume === true,
@@ -734,10 +739,7 @@ function pinnedRules(opts: Options, session: ReplaySession, ingested: ReplaySess
   const text = oneLine(probes.find((p) => p.kind === "session-start")?.text ?? "");
   const start = text.indexOf("## Rules");
   const end = text.indexOf(" ## ", start + 1);
-  const pinned = ingested
-    .filter((s) => s.project === session.project)
-    .flatMap(detectRules)
-    .filter((r) => isArmRule(opts, r))
+  const pinned = armRules(opts, ingested.filter((s) => s.project === session.project).flatMap(detectRules))
     .filter((r) => text.includes(oneLine(r.text).slice(0, 80)))
     .map((r) => ({ sessionId: r.sessionId, turn: r.turn }));
   return { pinned, blockChars: start < 0 ? 0 : (end < 0 ? text.length : end) - start };
@@ -750,17 +752,17 @@ function readApprovedRules(path: string): ReadonlySet<string> {
   return new Set(ids as string[]);
 }
 
-function isArmRule(opts: Options, rule: { sessionId: string; turn: number }): boolean {
-  return opts.rulesArm !== "approved" || opts.approvedRules?.has(`${rule.sessionId}:${rule.turn}`) === true;
+// The arm's rules among the detected ones; the approved arm refuses a rule its review never judged.
+function armRules<R extends { sessionId: string; turn: number }>(opts: Options, rules: R[]): R[] {
+  if (opts.rulesArm !== "approved") return rules;
+  assertReviewed(rules, opts.reviewedRules ?? new Set());
+  return rules.filter((r) => opts.approvedRules?.has(`${r.sessionId}:${r.turn}`) === true);
 }
 
 // The treatment: each correction the repo's cue detects in an earlier Session
 // of this project, saved as a `type: "rule"` Memory in the order it was typed.
 async function writeRules(opts: Options, baseUrl: string, session: ReplaySession, ingested: ReplaySession[]): Promise<number> {
-  const rules = ingested
-    .filter((s) => s.project === session.project)
-    .flatMap(detectRules)
-    .filter((r) => isArmRule(opts, r))
+  const rules = armRules(opts, ingested.filter((s) => s.project === session.project).flatMap(detectRules))
     .sort((a, b) => a.at.localeCompare(b.at));
   for (const rule of rules) await post(baseUrl, "remember", { content: rule.text, type: "rule", project: session.project });
   return rules.length;
