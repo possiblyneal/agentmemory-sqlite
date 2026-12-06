@@ -37,7 +37,6 @@ async function main() {
   const sessionId = (data.session_id as string) || "unknown";
   const cwd = hookCwd(data) || process.cwd();
   const project = resolveProject(cwd);
-  scheduleReceipt({ sessionId, project, event: "pre-compact", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
 
   if (process.env["CLAUDE_MEMORY_BRIDGE"] === "true") {
     try {
@@ -72,6 +71,7 @@ async function main() {
     recordMissedInjection("pre-compact", missReason(err));
     // best effort -- don't block compaction
   }
+  scheduleReceipt({ sessionId, project, event: "pre-compact", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
 }
 
 main().catch(() => process.exit(0));

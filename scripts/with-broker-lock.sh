@@ -14,6 +14,10 @@ if [[ "${1:-}" != "--" && -n "${1:-}" ]]; then hours="$1"; shift; fi
 shift
 [[ $# -gt 0 ]] || { echo "no command given" >&2; exit 2; }
 
+if [[ "$("$here/broker-lock.sh" status 2>&1 | grep -c unlocked)" -lt 2 ]]; then
+  echo "AI machine already locked by another run; not starting" >&2
+  exit 3
+fi
 "$here/broker-lock.sh" on "$hours"
 trap '"$here/broker-lock.sh" off' EXIT
 trap 'exit 130' INT

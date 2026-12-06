@@ -70,8 +70,6 @@ async function main() {
   const cwd = hookCwd(data) || process.cwd();
   const project = resolveProject(cwd);
 
-  scheduleReceipt({ sessionId, project, event: "session-start", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
-
   const url = `${REST_URL}/agentmemory/session/start`;
   const init: RequestInit = {
     method: "POST",
@@ -87,6 +85,7 @@ async function main() {
       ...init,
       signal: AbortSignal.timeout(REGISTER_TIMEOUT_MS),
     }).catch(() => {});
+  scheduleReceipt({ sessionId, project, event: "session-start", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
     return;
   }
 
@@ -107,6 +106,7 @@ async function main() {
     recordMissedInjection("session-start", missReason(err));
     // silently fail -- don't block Claude Code startup
   }
+  scheduleReceipt({ sessionId, project, event: "session-start", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
 }
 
 main().catch(() => process.exit(0));

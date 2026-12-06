@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { rmSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +18,7 @@ export interface ReceiptRequest {
   event: ReceiptEvent;
   cwd: string;
   transcriptPath?: string;
+  promptSha?: string;
 }
 
 export type CheckoutPin =
@@ -50,6 +52,8 @@ async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): Pr
   return stdout.trim();
 }
 
+let activeIndex: string | undefined;
+
 async function optional(cwd: string, args: string[]): Promise<string | null> {
   return git(cwd, args).catch(() => null);
 }
@@ -57,7 +61,9 @@ async function optional(cwd: string, args: string[]): Promise<string | null> {
 // Records the working tree, untracked files included and ignored ones left
 // out, as a commit under refs/agentmemory/receipts so `git gc` keeps it. It
 // builds the tree in a private index, so the checkout's index, HEAD and
-// working files are untouched.
+// working files are untouched. The index starts from HEAD rather than a copy
+// of the real one: a copied stat cache can miss a same-size edit made in the
+// same second, at the price of re-hashing every file.
 export async function pinCheckout(cwd: string, sessionId: string, at: number): Promise<CheckoutPin> {
   const root = await optional(cwd, ["rev-parse", "--show-toplevel"]);
   if (!root) return { repo: false };
@@ -65,6 +71,7 @@ export async function pinCheckout(cwd: string, sessionId: string, at: number): P
   if (!gitDir) return { repo: true, error: "no git dir" };
 
   const index = join(gitDir, `agentmemory-receipt-index-${process.pid}`);
+  activeIndex = index;
   const env = {
     GIT_INDEX_FILE: index,
     GIT_AUTHOR_NAME: "agentmemory",
@@ -92,6 +99,8 @@ export async function pinCheckout(cwd: string, sessionId: string, at: number): P
     return { repo: true, error: err instanceof Error ? err.message.slice(0, 200) : "git failed" };
   } finally {
     await rm(index, { force: true });
+    await rm(`${index}.lock`, { force: true });
+    activeIndex = undefined;
   }
 }
 
@@ -120,7 +129,13 @@ async function readStdin(): Promise<string> {
 }
 
 export async function runReceiptWorker(): Promise<void> {
-  const deadline = setTimeout(() => process.exit(0), WORKER_DEADLINE_MS);
+  const deadline = setTimeout(() => {
+    if (activeIndex) {
+      rmSync(activeIndex, { force: true });
+      rmSync(`${activeIndex}.lock`, { force: true });
+    }
+    process.exit(0);
+  }, WORKER_DEADLINE_MS);
   deadline.unref();
   let request: ReceiptRequest;
   try {
@@ -148,6 +163,7 @@ export async function runReceiptWorker(): Promise<void> {
       project: request.project,
       event: request.event,
       checkout,
+      ...(request.promptSha && { promptSha: request.promptSha }),
       ...(transcript && { transcript }),
     }),
     signal: AbortSignal.timeout(10_000),

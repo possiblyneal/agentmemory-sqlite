@@ -9,7 +9,7 @@ import { isTersePrompt, MAX_REPLY_QUERY_CHARS } from "../utils/terse-prompt.js";
 import { getPromptRerankConfig } from "../config.js";
 import { lessonToObservation } from "../state/memory-utils.js";
 import { gateByRelevance } from "./prompt-rerank.js";
-import { noteTrace } from "./receipts.js";
+import { noteTrace, promptSha } from "./receipts.js";
 import { searchLessons } from "./lessons.js";
 import { injectedInSession, refKey, withFiles } from "./injections.js";
 import { newerAboveShadowed, shadowedMemoryIds } from "./memory-shadow.js";
@@ -313,6 +313,7 @@ export function registerPromptContextFunction(sdk: ISdk, kv: StateKV): void {
       );
       const traceFor = (injected: InjectedRef[]) =>
         noteTrace(data.sessionId, {
+          promptSha: promptSha(data.prompt),
           query: prompt,
           candidates: earlier.map((r) => r.observation.id),
           pool: pool.map(({ hit }) => hit.observation.id),

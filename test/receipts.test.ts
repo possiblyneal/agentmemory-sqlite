@@ -8,7 +8,7 @@ vi.mock("../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { registerReceiptFunction, noteTrace } from "../src/functions/receipts.js";
+import { registerReceiptFunction, noteTrace, promptSha } from "../src/functions/receipts.js";
 import { pinCheckout } from "../src/hooks/_receipt.js";
 import { KV } from "../src/state/schema.js";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
@@ -44,12 +44,39 @@ describe("mem::receipt", () => {
     await kv.set(KV.memories, "m2", { id: "m2", project: "other", content: "theirs" });
     const sdk = mockSdk();
     registerReceiptFunction(sdk as never, kv as never);
-    noteTrace("s", { query: "q", candidates: ["a"], pool: ["a"], passed: ["a"], injected: ["a"] });
-    await sdk.trigger({ function_id: "mem::receipt", payload: { sessionId: "s", project: "p", event: "prompt-submit", checkout: { repo: false } } });
+    noteTrace("s", { promptSha: promptSha("hello"), query: "q", candidates: ["a"], pool: ["a"], passed: ["a"], injected: ["a"] });
+    await sdk.trigger({ function_id: "mem::receipt", payload: { sessionId: "s", project: "p", event: "prompt-submit", checkout: { repo: false }, promptSha: promptSha("hello") } });
     const line = JSON.parse((await readFile(join(dir, "receipts", "s.ndjson"), "utf8")).trim());
     expect(line.trace.query).toBe("q");
     const blob = JSON.parse(await readFile(join(dir, "receipts", "blobs", `${line.store.snapshots.memories}.json`), "utf8"));
     expect(blob.map((m: { id: string }) => m.id)).toEqual(["m1"]);
+  });
+});
+
+describe("mem::receipt concurrency and trace matching", () => {
+  function setup() {
+    const kv = mockKV() as ReturnType<typeof mockKV> & { count?: (scope: string) => Promise<number> };
+    kv.count = async (scope) => (await kv.list(scope)).length;
+    const sdk = mockSdk();
+    registerReceiptFunction(sdk as never, kv as never);
+    return { kv, sdk };
+  }
+
+  it("writes two receipts that share a blob at the same time", async () => {
+    const { kv, sdk } = setup();
+    await kv.set(KV.memories, "m1", { id: "m1", project: "p", content: "x" });
+    const send = (sessionId: string) =>
+      sdk.trigger({ function_id: "mem::receipt", payload: { sessionId, project: "p", event: "session-start", checkout: {} } });
+    const results = await Promise.allSettled([send("a"), send("b"), send("c")]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+  });
+
+  it("gives a receipt only the trace of its own prompt", async () => {
+    const { sdk } = setup();
+    noteTrace("s", { promptSha: promptSha("turn 2"), query: "q2", candidates: [], pool: [], passed: [], injected: [] });
+    await sdk.trigger({ function_id: "mem::receipt", payload: { sessionId: "s", event: "prompt-submit", checkout: {}, promptSha: promptSha("turn 1") } });
+    const line = JSON.parse((await readFile(join(dir, "receipts", "s.ndjson"), "utf8")).trim());
+    expect(line.trace).toBeNull();
   });
 });
 

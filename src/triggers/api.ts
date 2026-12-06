@@ -1245,6 +1245,7 @@ export function registerApiTriggers(
         event: ReceiptEvent;
         checkout: unknown;
         transcript?: { path: string; bytes: number };
+        promptSha?: string;
       }>,
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
@@ -1269,9 +1270,12 @@ export function registerApiTriggers(
       ) {
         return { status_code: 400, body: { error: "transcript needs a string path and a numeric bytes" } };
       }
+      if (body.promptSha !== undefined && typeof body.promptSha !== "string") {
+        return { status_code: 400, body: { error: "promptSha must be a string" } };
+      }
       const result = await sdk.trigger({
         function_id: "mem::receipt",
-        payload: pickFields(body, ["sessionId", "project", "event", "checkout", "transcript"]),
+        payload: pickFields(body, ["sessionId", "project", "event", "checkout", "transcript", "promptSha"]),
       });
       return { status_code: 200, body: result };
     },

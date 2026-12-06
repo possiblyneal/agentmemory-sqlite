@@ -4,6 +4,7 @@ import { shouldSkipSession } from "./sdk-guard.js";
 import { resolveProject, hookCwd } from "./_project.js";
 import { INJECT_TIMEOUT_MS, recordMissedInjection, missReason } from "./_missed-injection.js";
 import { lastAgentReply, withinDeadline } from "./_last-reply.js";
+import { createHash } from "node:crypto";
 import { isReceiptWorker, runReceiptWorker, scheduleReceipt } from "./_receipt.js";
 import { isTersePrompt } from "../utils/terse-prompt.js";
 
@@ -64,7 +65,7 @@ async function main() {
     signal: AbortSignal.timeout(3000),
   }).catch(() => {});
   if (INJECT_CONTEXT && data.hook_event_name === "UserPromptSubmit" && !data.agent_id) {
-    scheduleReceipt({ sessionId, project, event: "prompt-submit", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
+    scheduleReceipt({ sessionId, project, event: "prompt-submit", cwd, promptSha: typeof prompt === "string" ? createHash("sha256").update(prompt).digest("hex") : undefined, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
   }
   setTimeout(() => process.exit(0), 500).unref();
 }

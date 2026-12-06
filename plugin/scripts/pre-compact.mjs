@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { execFile, execSync, spawn } from "node:child_process";
@@ -219,6 +219,7 @@ async function git(cwd, args, env = {}) {
 	});
 	return stdout.trim();
 }
+let activeIndex;
 async function optional(cwd, args) {
 	return git(cwd, args).catch(() => null);
 }
@@ -231,6 +232,7 @@ async function pinCheckout(cwd, sessionId, at) {
 		error: "no git dir"
 	};
 	const index = join(gitDir, `agentmemory-receipt-index-${process.pid}`);
+	activeIndex = index;
 	const env = {
 		GIT_INDEX_FILE: index,
 		GIT_AUTHOR_NAME: "agentmemory",
@@ -283,6 +285,8 @@ async function pinCheckout(cwd, sessionId, at) {
 		};
 	} finally {
 		await rm(index, { force: true });
+		await rm(`${index}.lock`, { force: true });
+		activeIndex = void 0;
 	}
 }
 function scheduleReceipt(request) {
@@ -308,7 +312,13 @@ async function readStdin() {
 	return input;
 }
 async function runReceiptWorker() {
-	setTimeout(() => process.exit(0), WORKER_DEADLINE_MS).unref();
+	setTimeout(() => {
+		if (activeIndex) {
+			rmSync(activeIndex, { force: true });
+			rmSync(`${activeIndex}.lock`, { force: true });
+		}
+		process.exit(0);
+	}, WORKER_DEADLINE_MS).unref();
 	let request;
 	try {
 		request = JSON.parse(await readStdin());
@@ -333,6 +343,7 @@ async function runReceiptWorker() {
 			project: request.project,
 			event: request.event,
 			checkout,
+			...request.promptSha && { promptSha: request.promptSha },
 			...transcript && { transcript }
 		}),
 		signal: AbortSignal.timeout(1e4)
@@ -363,13 +374,6 @@ async function main() {
 	const sessionId = data.session_id || "unknown";
 	const cwd = hookCwd(data) || process.cwd();
 	const project = resolveProject(cwd);
-	scheduleReceipt({
-		sessionId,
-		project,
-		event: "pre-compact",
-		cwd,
-		transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : void 0
-	});
 	if (process.env["CLAUDE_MEMORY_BRIDGE"] === "true") try {
 		await fetch(`${REST_URL}/agentmemory/claude-bridge/sync`, {
 			method: "POST",
@@ -396,6 +400,13 @@ async function main() {
 	} catch (err) {
 		recordMissedInjection("pre-compact", missReason(err));
 	}
+	scheduleReceipt({
+		sessionId,
+		project,
+		event: "pre-compact",
+		cwd,
+		transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : void 0
+	});
 }
 main().catch(() => process.exit(0));
 //#endregion
