@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DecisionKey } from "../eval/runner/decision-key.js";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertReviewed, readReviewedIds, reviewedPath, parseVerdicts, review, reviewSeconds, selectionOptions } from "../eval/runner/rule-approval.js";
 
@@ -54,6 +53,7 @@ describe("rule approval review", () => {
   });
 
   it("reads the reviewed set from the latest run, not the accumulated ledger, and refuses its absence", () => {
+    mkdirSync(join(process.cwd(), "tmp"), { recursive: true });
     const dir = mkdtempSync(join(process.cwd(), "tmp", "reviewed-"));
     try {
       const approved = join(dir, "approved-rules.json");
