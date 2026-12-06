@@ -75,6 +75,7 @@ import { registerSmartSearchFunction } from "./functions/smart-search.js";
 import { registerIdleSessionSweepFunction } from "./functions/idle-session-sweep.js";
 import { registerRecentSearchesSweepFunction } from "./functions/recent-searches-sweep.js";
 import { registerInjectionsFunction } from "./functions/injections.js";
+import { registerReceiptFunction } from "./functions/receipts.js";
 import { registerProfileFunction } from "./functions/profile.js";
 import { registerAutoForgetFunction } from "./functions/auto-forget.js";
 import { registerExportImportFunction } from "./functions/export-import.js";
@@ -409,6 +410,7 @@ async function main() {
   registerRecentSearchesSweepFunction(sdk, kv);
   registerIdleSessionSweepFunction(sdk, kv);
   registerInjectionsFunction(sdk, kv);
+  registerReceiptFunction(sdk, kv);
 
   registerApiTriggers(sdk, kv, secret, metricsStore, provider);
   registerEventTriggers(sdk, kv);
@@ -551,7 +553,7 @@ async function main() {
     `Ready. ${embeddingProvider ? "Triple-stream (BM25+Vector+Graph)" : "BM25+Graph"} search active.`,
   );
   bootLog(
-    `REST API: 102 endpoints at http://localhost:${config.restPort}/agentmemory/*`,
+    `REST API: 103 endpoints at http://localhost:${config.restPort}/agentmemory/*`,
   );
   bootLog(
     `MCP surface (opt-in via \`agentmemory mcp\`): ${getAllTools().length} tools · 6 resources · 3 prompts`,

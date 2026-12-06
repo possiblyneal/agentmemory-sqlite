@@ -4,6 +4,8 @@ import { shouldSkipSession } from "./sdk-guard.js";
 import { resolveProject, hookCwd } from "./_project.js";
 import { recordMissedInjection, missReason } from "./_missed-injection.js";
 
+import { isReceiptWorker, runReceiptWorker, scheduleReceipt } from "./_receipt.js";
+
 hydrateHookEnv();
 
 const REST_URL = process.env["AGENTMEMORY_URL"] || "http://localhost:3111";
@@ -16,6 +18,7 @@ function authHeaders(): Record<string, string> {
 }
 
 async function main() {
+  if (isReceiptWorker()) return runReceiptWorker();
   let input = "";
   for await (const chunk of process.stdin) {
     input += chunk;
@@ -32,7 +35,8 @@ async function main() {
   if (shouldSkipSession()) return;
 
   const sessionId = (data.session_id as string) || "unknown";
-  const project = resolveProject(hookCwd(data));
+  const cwd = hookCwd(data) || process.cwd();
+  const project = resolveProject(cwd);
 
   if (process.env["CLAUDE_MEMORY_BRIDGE"] === "true") {
     try {
@@ -67,6 +71,7 @@ async function main() {
     recordMissedInjection("pre-compact", missReason(err));
     // best effort -- don't block compaction
   }
+  scheduleReceipt({ sessionId, project, event: "pre-compact", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
 }
 
 main().catch(() => process.exit(0));

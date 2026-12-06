@@ -4,6 +4,8 @@ import { shouldSkipSession } from "./sdk-guard.js";
 import { resolveProject, hookCwd } from "./_project.js";
 import { INJECT_TIMEOUT_MS, recordMissedInjection, missReason } from "./_missed-injection.js";
 
+import { isReceiptWorker, runReceiptWorker, scheduleReceipt } from "./_receipt.js";
+
 hydrateHookEnv();
 
 // Session-start hook.
@@ -43,6 +45,7 @@ function contextPayload(data: Record<string, unknown>, context: string): string 
 }
 
 async function main() {
+  if (isReceiptWorker()) return runReceiptWorker();
   let input = "";
   for await (const chunk of process.stdin) {
     input += chunk;
@@ -82,6 +85,7 @@ async function main() {
       ...init,
       signal: AbortSignal.timeout(REGISTER_TIMEOUT_MS),
     }).catch(() => {});
+  scheduleReceipt({ sessionId, project, event: "session-start", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
     return;
   }
 
@@ -102,6 +106,7 @@ async function main() {
     recordMissedInjection("session-start", missReason(err));
     // silently fail -- don't block Claude Code startup
   }
+  scheduleReceipt({ sessionId, project, event: "session-start", cwd, transcriptPath: typeof data.transcript_path === "string" ? data.transcript_path : undefined });
 }
 
 main().catch(() => process.exit(0));

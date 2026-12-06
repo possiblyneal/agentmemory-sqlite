@@ -27,6 +27,7 @@ import { parsePatternsLimit, PATTERNS_LIMIT_ERROR } from "../functions/patterns.
 import { parseOptionalFiniteNumber, parseOptionalPositiveInt } from "../utils/parse-number.js";
 import { recordProjectActivity } from "../state/project-time.js";
 import { recordInjection } from "../functions/injections.js";
+import { RECEIPT_EVENTS, type ReceiptEvent } from "../functions/receipts.js";
 import { MAX_REPLY_QUERY_CHARS } from "../utils/terse-prompt.js";
 import { isHarnessMessage } from "../utils/harness-message.js";
 import { isBelowWordFloor } from "../functions/prompt-context.js";
@@ -1234,6 +1235,55 @@ export function registerApiTriggers(
     type: "http",
     function_id: "api::prompt-context",
     config: { api_path: "/agentmemory/prompt-context", http_method: "POST" },
+  });
+
+  sdk.registerFunction("api::receipt",
+    async (
+      req: ApiRequest<{
+        sessionId: string;
+        project?: string;
+        event: ReceiptEvent;
+        checkout: unknown;
+        transcript?: { path: string; bytes: number };
+        promptSha?: string;
+      }>,
+    ): Promise<Response> => {
+      const authErr = checkAuth(req, secret);
+      if (authErr) return authErr;
+      const body = req.body;
+      if (!body || typeof body.sessionId !== "string" || !body.sessionId) {
+        return { status_code: 400, body: { error: "sessionId (string) is required" } };
+      }
+      if (!RECEIPT_EVENTS.includes(body.event)) {
+        return { status_code: 400, body: { error: `event must be one of ${RECEIPT_EVENTS.join(", ")}` } };
+      }
+      if (body.project !== undefined && (typeof body.project !== "string" || !body.project.trim())) {
+        return { status_code: 400, body: { error: "project must be a non-empty string" } };
+      }
+      if (!body.checkout || typeof body.checkout !== "object") {
+        return { status_code: 400, body: { error: "checkout (object) is required" } };
+      }
+      const transcript = body.transcript;
+      if (
+        transcript !== undefined &&
+        (typeof transcript?.path !== "string" || !Number.isFinite(transcript.bytes))
+      ) {
+        return { status_code: 400, body: { error: "transcript needs a string path and a numeric bytes" } };
+      }
+      if (body.promptSha !== undefined && typeof body.promptSha !== "string") {
+        return { status_code: 400, body: { error: "promptSha must be a string" } };
+      }
+      const result = await sdk.trigger({
+        function_id: "mem::receipt",
+        payload: pickFields(body, ["sessionId", "project", "event", "checkout", "transcript", "promptSha"]),
+      });
+      return { status_code: 200, body: result };
+    },
+  );
+  sdk.registerTrigger({
+    type: "http",
+    function_id: "api::receipt",
+    config: { api_path: "/agentmemory/receipt", http_method: "POST" },
   });
 
   sdk.registerFunction("api::remember",
