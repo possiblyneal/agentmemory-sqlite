@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { DecisionKey } from "../eval/runner/decision-key.js";
-import { parseVerdicts, review, reviewSeconds, selectionOptions } from "../eval/runner/rule-approval.js";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { assertReviewed, readReviewedIds, reviewedPath, parseVerdicts, review, reviewSeconds, selectionOptions } from "../eval/runner/rule-approval.js";
 
 const candidate = (id: string, text: string) => ({ id, project: "p", at: "2026-01-01T00:00:00Z", text, reply: "" });
 
@@ -42,5 +44,25 @@ describe("rule approval review", () => {
     let calls = 0;
     await expect(review([candidate("a:1", "x")], async () => { calls++; throw new Error("down"); })).rejects.toThrow("down");
     expect(calls).toBe(1);
+  });
+
+  it("names the detected rules the review never judged", () => {
+    const rules = [{ sessionId: "a", turn: 1 }, { sessionId: "b", turn: 2 }, { sessionId: "b", turn: 2 }];
+    expect(() => assertReviewed(rules, new Set(["a:1"]))).toThrow("1 detected rules were never reviewed (run eval:rule-approval with the same --projects, --cap, --min-turns and --key as this replay): b:2");
+    expect(() => assertReviewed(rules, new Set(["a:1", "b:2"]))).not.toThrow();
+  });
+
+  it("reads the reviewed set from the latest run, not the accumulated ledger, and refuses its absence", () => {
+    mkdirSync(join(process.cwd(), "tmp"), { recursive: true });
+    const dir = mkdtempSync(join(process.cwd(), "tmp", "reviewed-"));
+    try {
+      const approved = join(dir, "approved-rules.json");
+      writeFileSync(`${approved}.verdicts.ndjson`, '{"id":"a:1","approve":true}\n{"id":"b:2","approve":true}\n');
+      expect(() => readReviewedIds(approved)).toThrow("rerun eval:rule-approval");
+      writeFileSync(reviewedPath(approved), '["b:2"]');
+      expect([...readReviewedIds(approved)]).toEqual(["b:2"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

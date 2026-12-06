@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,6 +71,30 @@ export function reviewSeconds(candidates: Pick<Candidate, "text">[]): number {
   return words / READ_WORDS_PER_SECOND + candidates.length * DECIDE_SECONDS;
 }
 
+// The candidate ids of the approval run that wrote `approvedPath`, approved or not. The verdict ledger
+// accumulates across runs, so it cannot say which selection the approved file came from.
+export function reviewedPath(approvedPath: string): string {
+  return `${approvedPath}.reviewed.json`;
+}
+
+export function readReviewedIds(approvedPath: string): ReadonlySet<string> {
+  const path = reviewedPath(approvedPath);
+  if (!existsSync(path)) throw new Error(`${path} is missing: rerun eval:rule-approval for the approved file ${approvedPath}`);
+  const ids: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) throw new Error(`${path} must be a JSON array of "<sessionId>:<turn>" strings`);
+  return new Set(ids as string[]);
+}
+
+// A detected rule the review never saw is neither approved nor rejected; the arm must not guess.
+export function assertReviewed(rules: readonly { sessionId: string; turn: number }[], reviewed: ReadonlySet<string>): void {
+  const missing = [...new Set(rules.map((r) => `${r.sessionId}:${r.turn}`).filter((id) => !reviewed.has(id)))];
+  if (missing.length === 0) return;
+  throw new Error(
+    `${missing.length} detected rules were never reviewed (run eval:rule-approval with the same --projects, --cap, --min-turns and --key as this replay): ` +
+      `${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}`,
+  );
+}
+
 // The probe force-loads every Session the key names; the reviewed candidates must come from the same set.
 export function selectionOptions(cap: number, minTurns: number, key: DecisionKey): Pick<LoadOptions, "cap" | "minTurns" | "include"> | null {
   if (!Number.isInteger(cap) || cap < 1 || !Number.isInteger(minTurns) || minTurns < 1) return null;
@@ -120,7 +144,9 @@ async function main(): Promise<void> {
     console.log(`reviewed ${Math.min(i + BATCH, todo.length)}/${todo.length}`);
   }
   const approved = candidates.filter((c) => done.get(c.id) === true);
+  rmSync(reviewedPath(out), { force: true });
   writeJsonAtomic(out, approved.map((c) => c.id));
+  writeJsonAtomic(reviewedPath(out), candidates.map((c) => c.id));
   const seconds = reviewSeconds(candidates);
   console.log(
     `${candidates.length} candidates, ${approved.length} approved; estimated review ${Math.round(seconds)} s ` +
